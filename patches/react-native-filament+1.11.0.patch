@@ -1,0 +1,64 @@
+diff --git a/node_modules/react-native-filament/src/utilities/withCleanupScope.ts b/node_modules/react-native-filament/src/utilities/withCleanupScope.ts
+index 20ec04e..7240524 100644
+--- a/node_modules/react-native-filament/src/utilities/withCleanupScope.ts
++++ b/node_modules/react-native-filament/src/utilities/withCleanupScope.ts
+@@ -1,34 +1,32 @@
+-import { InteractionManager } from 'react-native'
+-
+ /**
+- * Operations that are releasing memory from JS should be executed after cleanup functions
+- * that are still operating on the resource.
+- * For example in a cleanup you might remove an asset from the scene, but you also want to release the memory of the asset.
+- * The memory release() function call should be wrapped with withCleanupScope.
+- *
+- * @note You probably don't need to call this yourself!
+- *
+- * @example
+- *
+- * ```ts
+- * useEffect(() => {
+- *  const asset = // ... acquire some resources
++ * Compatibility fix for react-native-filament@1.11.0 on React Native versions
++ * where InteractionManager was removed.
+  *
+- *   return withCleanupScope(() => {
+- *     asset.release()
+- *   })
+- * })
+- * ```
++ * Keep cleanup deferred so other React/worklet cleanup work can finish first.
+  */
++type IdleScheduler = (
++  callback: () => void,
++  options?: {timeout: number},
++) => number;
++
+ export function withCleanupScope(cleanupFunction: Function) {
+   return () => {
+-    // runAfterInteractions to make sure its called after all children have run their cleanup and all interactions are done
+-    InteractionManager.runAfterInteractions(() => {
+-      // Cleanup in worklets context, as cleanup functions might also use the worklet context
+-      // and we want to queue our cleanup after all other worklets have run
++    const finishCleanup = () => {
++      // Preserve the library's extra macrotask delay for worklet resource cleanup.
+       setTimeout(() => {
+-        cleanupFunction()
+-      }, 0)
+-    })
+-  }
++        cleanupFunction();
++      }, 0);
++    };
++
++    const scheduleIdle = (globalThis as typeof globalThis & {
++      requestIdleCallback?: IdleScheduler;
++    }).requestIdleCallback;
++
++    if (typeof scheduleIdle === 'function') {
++      scheduleIdle(finishCleanup, {timeout: 500});
++    } else {
++      // Compatible fallback for runtimes without requestIdleCallback.
++      setTimeout(finishCleanup, 0);
++    }
++  };
+ }

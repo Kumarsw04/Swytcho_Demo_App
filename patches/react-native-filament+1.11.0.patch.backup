@@ -1,0 +1,41 @@
+diff --git a/node_modules/react-native-filament/src/utilities/withCleanupScope.ts b/node_modules/react-native-filament/src/utilities/withCleanupScope.ts
+index 9674ab4..79ce6ce 100644
+--- a/node_modules/react-native-filament/src/utilities/withCleanupScope.ts
++++ b/node_modules/react-native-filament/src/utilities/withCleanupScope.ts
+@@ -1,4 +1,3 @@
+-import { InteractionManager } from 'react-native'
+ /**
+  * Operations that are releasing memory from JS should be executed after cleanup functions
+  * that are still operating on the resource.
+@@ -19,15 +18,26 @@
+  * })
+  * ```
+  */
++type IdleScheduler = (callback: () => void, options?: {timeout?: number}) => number
++
+ export function withCleanupScope(cleanupFunction: Function) {
+   return () => {
+-    // runAfterInteractions to make sure its called after all children have run their cleanup and all interactions are done
+-    InteractionManager.runAfterInteractions(() => {
+-      // Cleanup in worklets context, as cleanup functions might also use the worklet context
+-      // and we want to queue our cleanup after all other worklets have run
++    // React Native 0.87 removed InteractionManager. Defer cleanup until idle.
++    const finishCleanup = () => {
++      // Worklet cleanup still needs the original extra macrotask delay.
+       setTimeout(() => {
+         cleanupFunction()
+       }, 0)
+-    })
++    }
++
++    const scheduleIdle = (globalThis as typeof globalThis & {
++      requestIdleCallback?: IdleScheduler
++    }).requestIdleCallback
++
++    if (typeof scheduleIdle === 'function') {
++      scheduleIdle(finishCleanup, {timeout: 500})
++    } else {
++      setTimeout(finishCleanup, 0)
++    }
+   }
+ }
