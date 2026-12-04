@@ -1,8 +1,32 @@
-import type {HostComponent, ViewProps} from 'react-native';
+
 import {codegenNativeComponent} from 'react-native';
+import type {CodegenTypes, HostComponent, ViewProps} from 'react-native';
+
+type FloorSelectedEvent = Readonly<{
+  floor: CodegenTypes.Int32;
+}>;
+
+type ObjectSelectedEvent = Readonly<{
+  assetKey: string;
+  nodeName: string;
+  category: string;
+  floor: CodegenTypes.Int32;
+}>;
 
 export interface NativeProps extends ViewProps {
   cameraMode?: string;
+  selectedFloor?: CodegenTypes.Int32;
+
+  // Absolute local path to an extracted GLB file.
+  modelPath?: string;
+
+  onFloorSelected?:
+    | CodegenTypes.BubblingEventHandler<FloorSelectedEvent>
+    | null;
+
+  onObjectSelected?:
+    | CodegenTypes.BubblingEventHandler<ObjectSelectedEvent>
+    | null;
 }
 
 export default codegenNativeComponent<NativeProps>(

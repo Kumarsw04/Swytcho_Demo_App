@@ -34,6 +34,31 @@ class NativeHouseViewManager(
         view.setCameraMode(cameraMode)
     }
 
+    @ReactProp(name = "selectedFloor", defaultInt = -1)
+    override fun setSelectedFloor(view: NativeHouseView, selectedFloor: Int) {
+        view.setSelectedFloor(selectedFloor)
+    }
+    @ReactProp(name = "modelPath")
+    override fun setModelPath(view: NativeHouseView, value: String?) {
+        view.setModelPath(value)
+    }
+
+    override fun getExportedCustomBubblingEventTypeConstants(): Map<String, Any> =
+        mapOf(
+            "onFloorSelected" to mapOf(
+                "phasedRegistrationNames" to mapOf(
+                    "bubbled" to "onFloorSelected",
+                    "captured" to "onFloorSelectedCapture"
+                )
+            ),
+            "onObjectSelected" to mapOf(
+                "phasedRegistrationNames" to mapOf(
+                    "bubbled" to "onObjectSelected",
+                    "captured" to "onObjectSelectedCapture"
+                )
+            )
+        )
+
     override fun onDropViewInstance(view: NativeHouseView) {
         view.dispose()
         super.onDropViewInstance(view)
