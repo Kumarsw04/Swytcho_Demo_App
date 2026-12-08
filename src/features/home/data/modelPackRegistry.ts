@@ -20,5 +20,8 @@ const MODEL_PACKS: Record<TestUserId, string> = {
 };
 
 export function getModelPackUrl(userId: TestUserId): string {
+  if (userId === 'user2') {
+    return 'asset:modelpacks/house_002_visible_wires.modelpack';
+  }
   return `${STORAGE_BASE}/${MODEL_PACKS[userId]}`;
 }
