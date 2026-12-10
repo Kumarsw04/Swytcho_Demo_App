@@ -28,6 +28,13 @@ export interface NativeProps extends ViewProps {
   onObjectSelected?:
     | CodegenTypes.BubblingEventHandler<ObjectSelectedEvent>
     | null;
+
+  onModelPackLoaded?: CodegenTypes.BubblingEventHandler<
+      Readonly<{
+        modelId: string;
+        electricalNetworkJson: string;
+      }>
+    >;
 }
 
 export default codegenNativeComponent<NativeProps>(

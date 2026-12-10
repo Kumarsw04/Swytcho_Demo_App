@@ -69,7 +69,6 @@ class NativeHouseView(
     // Latest electrical-flow state received from the shared TypeScript engine.
     private var pendingFlowStatePayload: String? = null
     private var modelRequestVersion = 0L
-    private var loadedModelId: String? = null
     private var queuedModel: UniversalModelPackLoader.LoadedPack? = null
     private var queuedModelVersion = -1L
     private var loadingSource: String? = null
@@ -175,7 +174,6 @@ class NativeHouseView(
             // loadModelGlb performs destroyModel internally.
             viewer.loadModelGlb(buffer)
             viewer.transformToUnitCube()
-            loadedModelId = pack.modelId
             cacheModelNames()
             bindUniversalMetadata(bundle.metadata)
             // The old G+3 demos are not generic ModelPack capabilities.
@@ -187,16 +185,17 @@ class NativeHouseView(
             createFloorSelector()
             setBadgeText("Loaded ${pack.modelId} · select a floor or equipment")
             Log.i(TAG, "ModelPack loaded into Filament: ${pack.modelId}")
+            emitModelPackLoaded(
+                pack.modelId,
+                pack.electricalNetworkJson
+            )
         } catch (error: Exception) {
             Log.e(TAG, "ModelPack scene replacement failed: ${pack.modelId}", error)
         }
     }
 
     // ModelPack bytes and V2 metadata are read together by UniversalModelPackLoader.
-    // Direct GLB selection plus Phase 7C physical cable meshes with emissive pulses.
-    // No runtime-created overlay lines or Python dependency.
     private var selectedFloor = -1
-    private val floorNamePattern = Regex("^floor_(\\d+)_", RegexOption.IGNORE_CASE)
     private val renderableNames = mutableMapOf<Int, String>()
     private var selectionBadge: TextView? = null
 
@@ -216,84 +215,6 @@ class NativeHouseView(
         val category: String,
         val floor: Int? = null
     )
-
-    // Phase 7C: Sectioned physical cable conduits authored IN the GLB.
-    // We brighten these real conduit mesh sections in order, NOT floors or
-    // equipment surfaces.  This one Floor 2 circuit is a labeled simulation.
-    private data class CableSection(
-        val entity: Int,
-        val primitive: Int,
-        val original: MaterialInstance,
-        val animated: MaterialInstance,
-        val distanceMeters: Float,
-        val upstreamRiser: Boolean
-    )
-    private val cableSections = mutableListOf<CableSection>()
-    private val cableNamePattern = Regex("^(.+)__pulse_(\\d{3})$")
-    private val cableRoutes = mapOf(
-        "wire_mdb_to_floor_2_riser" to Pair(0f, 4.96f),
-        "floor_2_wire_db_to_junction" to Pair(4.96f, 10.842f),
-        "floor_2_wire_junction_to_room_1" to Pair(15.802f, 2.26f),
-        "floor_2_wire_junction_to_room_2" to Pair(15.802f, 6.42f)
-    )
-    private var demoEnabled = false
-    private var demoStartNanos = 0L
-    private var lastDemoEmissionNanos = 0L
-    private var demoToggle: TextView? = null
-    private val demoMaterialIntervalNanos = 66_000_000L // <=15 material updates/sec
-
-    // Diffusers are ORIGINAL lamps added to the wired GLB, not screen overlays.
-    private data class LampMaterial(
-        val entity: Int,
-        val primitive: Int,
-        val original: MaterialInstance,
-        val powered: MaterialInstance
-    )
-    private val lampMaterials = mutableListOf<LampMaterial>()
-
-    // Final customization: reversible visual power-state simulation for the
-    // opened floor. Floor 2 wired GLB has two real modeled lamp fixtures.
-    private var roomSupplyControl: TextView? = null
-    private var roomSupplyOn = true
-    private var roomSupplyTarget = 1f
-    private var roomSupplyProgress = 1f
-    private var lastSupplyFrameNanos = 0L
-    private val roomLightEntities = mutableListOf<Int>()
-
-    // Each original GLB material is preserved and restored. Material overrides
-    // only exist while a floor is fading to/from simulated power OFF.
-    private data class RoomMaterialSwap(
-        val entity: Int,
-        val primitive: Int,
-        val original: MaterialInstance,
-        val tinted: MaterialInstance
-    )
-    private val roomMaterialSwaps = mutableListOf<RoomMaterialSwap>()
-
-    private fun classifyObject(name: String): PickedObject {
-        if (loadedModelId != "SWYTCHO_Gplus3") {
-            return PickedObject(name, "object")
-        }
-        val lower = name.lowercase(java.util.Locale.ROOT)
-        val floor = floorNamePattern.find(lower)?.groupValues?.get(1)?.toIntOrNull()
-        return when {
-            cableNamePattern.matches(lower) || lower.startsWith("floor_2_wire_") ||
-                lower.startsWith("wire_mdb_to_floor_2") ->
-                PickedObject("Floor 2 lighting conduit (DEMO)", "wiring")
-            lower.startsWith("roof_solar_panel_") || lower.startsWith("roof_solar_frame_") ->
-                PickedObject("Solar panels", "solar")
-            lower.startsWith("dg_") -> PickedObject("DG generator", "dg")
-            lower.startsWith("ev_charger_") -> PickedObject("EV charger", "ev")
-            lower == "water_pump" || lower.startsWith("pump_") ->
-                PickedObject("Water pump", "pump")
-            lower == "roof_water_tank" -> PickedObject("Water tank", "tank")
-            floor != null -> PickedObject("Floor $floor", "floor", floor)
-            lower.startsWith("lift_") -> PickedObject("Lift", "lift")
-            lower.startsWith("roof_") || lower.startsWith("rooftop_") ->
-                PickedObject("Roof", "roof")
-            else -> PickedObject(name.replace('_', ' '), "object")
-        }
-    }
 
     /** Stable logical key for a named GLB object; NOT a backend meter/device ID. */
     private fun assetKeyFor(name: String, picked: PickedObject): String {
@@ -341,435 +262,6 @@ class NativeHouseView(
         ).apply { bottomMargin = (10 * resources.displayMetrics.density).toInt() }
         addView(badge, params)
         selectionBadge = badge
-    }
-
-    /** Native debug control: no JS / Codegen changes needed. */
-    private fun createDemoToggle() {
-        val density = resources.displayMetrics.density
-        val control = TextView(context).apply {
-            text = if (demoEnabled) "CABLE FLOW · DEMO ON" else "CABLE FLOW · DEMO OFF"
-            textSize = 10f
-            setTextColor(Color.WHITE)
-            setBackgroundColor(Color.argb(230, 7, 48, 38))
-            setPadding(
-                (12 * density).toInt(), (9 * density).toInt(),
-                (12 * density).toInt(), (9 * density).toInt()
-            )
-            isClickable = true
-            isFocusable = true
-            contentDescription = "Toggle simulated electricity travelling through physical GLB conduits"
-            setOnClickListener { setEnergyDemoEnabled(!demoEnabled) }
-        }
-        addView(control, LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            Gravity.TOP or Gravity.END
-        ).apply {
-            topMargin = (10 * density).toInt()
-            rightMargin = (10 * density).toInt()
-        })
-        demoToggle = control
-    }
-
-    private fun createRoomSupplyControl() {
-        val density = resources.displayMetrics.density
-        val control = TextView(context).apply {
-            text = "STOP SUPPLY · DEMO"
-            textSize = 10f
-            setTextColor(Color.WHITE)
-            setBackgroundColor(Color.argb(235, 55, 58, 40))
-            setPadding(
-                (12 * density).toInt(), (9 * density).toInt(),
-                (12 * density).toInt(), (9 * density).toInt()
-            )
-            visibility = if (cutawayFloor in 0..3) View.VISIBLE else View.GONE
-            isClickable = true
-            isFocusable = true
-            contentDescription = "Toggle simulated power supply on the selected floor"
-            setOnClickListener {
-                if (cutawayFloor in 0..3 && cutawayTarget == 1f) {
-                    setRoomSupply(!roomSupplyOn)
-                }
-            }
-        }
-        addView(control, LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            Gravity.TOP or Gravity.END
-        ).apply {
-            topMargin = (55 * density).toInt()
-            rightMargin = (10 * density).toInt()
-        })
-        roomSupplyControl = control
-    }
-
-    /** OFF affects visuals only; it never calls an API or operates hardware. */
-    private fun setRoomSupply(enabled: Boolean) {
-        if (cutawayFloor !in 0..3 || roomSupplyOn == enabled) return
-        roomSupplyOn = enabled
-        roomSupplyTarget = if (enabled) 1f else 0f
-        lastSupplyFrameNanos = 0L
-        lastDemoEmissionNanos = 0L
-        if (!enabled) {
-            // Avoid stacking selection and darkening overrides on one primitive.
-            clearHighlight()
-            installRoomDimmingMaterials(cutawayFloor)
-        }
-        roomSupplyControl?.text = if (enabled) {
-            "STOP SUPPLY · DEMO"
-        } else {
-            "RESTORE SUPPLY · DEMO"
-        }
-        setBadgeText(if (enabled) {
-            "Floor $cutawayFloor · DEMO supply restored · lamps on"
-        } else {
-            "Floor $cutawayFloor · DEMO power cut · rooms dark"
-        })
-        startRendering()
-    }
-
-    /**
-     * Two warm Filament point lights illuminate the existing modeled rooms.
-     * Room point lights illuminate existing GLB geometry; lamps are controlled separately.
-     */
-    private fun createRoomLights() {
-        val viewer = modelViewer ?: return
-        releaseRoomLights()
-        val y = cutawayFocusY.toFloat() + 0.13f
-        val spots = arrayOf(
-            floatArrayOf(-0.30f, y, MODEL_CENTER_Z.toFloat() - 0.15f),
-            floatArrayOf( 0.30f, y, MODEL_CENTER_Z.toFloat() + 0.15f)
-        )
-        for (spot in spots) {
-            val entity = EntityManager.get().create()
-            LightManager.Builder(LightManager.Type.POINT)
-                .color(1.0f, 0.76f, 0.48f)
-                .intensity(3_000.0f)
-                .falloff(1.4f)
-                .position(spot[0], spot[1], spot[2])
-                .castShadows(false)
-                .build(viewer.engine, entity)
-            viewer.scene.addEntity(entity)
-            roomLightEntities.add(entity)
-        }
-        // The actual travelling electricity is shown on physical cable meshes.
-        // No green point-light sweep is created above the floor.
-    }
-
-    private fun releaseRoomLights() {
-        val viewer = modelViewer ?: run {
-            roomLightEntities.clear()
-            return
-        }
-        for (entity in roomLightEntities) {
-            viewer.scene.removeEntity(entity)
-            viewer.engine.destroyEntity(entity)
-            EntityManager.get().destroy(entity)
-        }
-        roomLightEntities.clear()
-    }
-
-    /** Dim the selected floor's architectural surfaces, not its independently controlled cables or lamps. */
-    private fun installRoomDimmingMaterials(floor: Int) {
-        if (roomMaterialSwaps.isNotEmpty()) return
-        val viewer = modelViewer ?: return
-        val renderables = viewer.engine.renderableManager
-        for ((entity, name) in renderableNames) {
-            if (!name.startsWith("floor_${floor}_", ignoreCase = true)) continue
-            // Leave exterior glazing transparent; darken actual floor surfaces,
-            // walls, furniture and steps instead.
-            if (name.contains("_balcony_glass", ignoreCase = true) ||
-                name.contains("__pulse_", ignoreCase = true) ||
-                name.startsWith("floor_2_light_room_", ignoreCase = true)) continue
-            val instance = renderables.getInstance(entity)
-            if (instance == 0) continue
-            for (primitive in 0 until renderables.getPrimitiveCount(instance)) {
-                val original = renderables.getMaterialInstanceAt(instance, primitive) ?: continue
-                val material = original.material
-                if (!material.hasParameter("baseColorFactor")) continue
-                val dark = material.createInstance()
-                try {
-                    // Same defaults used by the working GLB highlight routine.
-                    // Keep COLOR_0 vertex colors; no extra textures are introduced.
-                    for (param in listOf(
-                        "baseColorIndex", "normalIndex", "metallicRoughnessIndex",
-                        "aoIndex", "emissiveIndex", "clearCoatIndex",
-                        "clearCoatRoughnessIndex", "clearCoatNormalIndex"
-                    )) {
-                        if (material.hasParameter(param)) dark.setParameter(param, -1)
-                    }
-                    if (material.hasParameter("metallicFactor")) {
-                        dark.setParameter("metallicFactor", 0f)
-                    }
-                    if (material.hasParameter("roughnessFactor")) {
-                        dark.setParameter("roughnessFactor", 0.85f)
-                    }
-                    dark.setParameter(
-                        "baseColorFactor", Colors.RgbaType.LINEAR,
-                        1f, 1f, 1f, 1f
-                    )
-                    if (material.hasParameter("emissiveFactor")) {
-                        dark.setParameter("emissiveFactor", Colors.RgbType.LINEAR, 0f, 0f, 0f)
-                    }
-                    renderables.setMaterialInstanceAt(instance, primitive, dark)
-                    roomMaterialSwaps.add(RoomMaterialSwap(entity, primitive, original, dark))
-                } catch (e: Exception) {
-                    viewer.engine.destroyMaterialInstance(dark)
-                    Log.w(TAG, "Could not dim $name", e)
-                }
-            }
-        }
-        Log.i(TAG, "Room power demo prepared ${roomMaterialSwaps.size} GLB primitives")
-    }
-
-    private fun clearRoomDimmingMaterials() {
-        val viewer = modelViewer ?: run {
-            roomMaterialSwaps.clear()
-            return
-        }
-        val renderables = viewer.engine.renderableManager
-        for (swap in roomMaterialSwaps) {
-            val instance = renderables.getInstance(swap.entity)
-            if (instance != 0) {
-                renderables.setMaterialInstanceAt(instance, swap.primitive, swap.original)
-            }
-        }
-        for (swap in roomMaterialSwaps) {
-            viewer.engine.destroyMaterialInstance(swap.tinted)
-        }
-        roomMaterialSwaps.clear()
-    }
-
-    /** Short visual fade, not continuous per-frame materials work. */
-    private fun updateRoomSupply(frameTimeNanos: Long) {
-        if (cutawayFloor == -1) return
-        if (roomSupplyProgress == roomSupplyTarget &&
-            !(roomSupplyProgress >= 1f && roomMaterialSwaps.isNotEmpty())
-        ) return
-        val dt = if (lastSupplyFrameNanos == 0L) 0.016f else {
-            ((frameTimeNanos - lastSupplyFrameNanos) / 1_000_000_000f)
-                .coerceIn(0f, 0.05f)
-        }
-        lastSupplyFrameNanos = frameTimeNanos
-        val step = dt / 0.55f
-        roomSupplyProgress = if (roomSupplyProgress < roomSupplyTarget) {
-            min(roomSupplyTarget, roomSupplyProgress + step)
-        } else {
-            max(roomSupplyTarget, roomSupplyProgress - step)
-        }
-        val lit = smoothStep(roomSupplyProgress)
-        if (cutawayFloor == 2) setLampBrightness(lit)
-        val viewer = modelViewer ?: return
-        val lm = viewer.engine.lightManager
-        for (entity in roomLightEntities) {
-            val instance = lm.getInstance(entity)
-            if (instance != 0) lm.setIntensity(instance, 3_000f * lit)
-        }
-        // Darkening remains visible despite outdoor sunlight, because we
-        // modulate the selected floor's existing vertex-colored material.
-        val brightness = 0.085f + 0.915f * lit
-        for (swap in roomMaterialSwaps) {
-            swap.tinted.setParameter(
-                "baseColorFactor", Colors.RgbaType.LINEAR,
-                brightness, brightness, brightness, 1f
-            )
-        }
-        if (roomSupplyProgress >= 1f && roomSupplyTarget >= 1f) {
-            clearRoomDimmingMaterials()
-        }
-    }
-
-    /** Toggle ONLY the authored physical cable route; no equipment-tour glow. */
-    private fun setEnergyDemoEnabled(enabled: Boolean) {
-        if (enabled && cableSections.isEmpty()) {
-            setBadgeText("Wired GLB missing; no cable segments to animate")
-            return
-        }
-        if (demoEnabled == enabled) return
-        demoEnabled = enabled
-        demoStartNanos = 0L
-        lastDemoEmissionNanos = 0L
-        demoToggle?.text = if (enabled) "CABLE FLOW · DEMO ON" else "CABLE FLOW · DEMO OFF"
-        setBadgeText(if (enabled) {
-            "FLOW ON · ${cableSections.size} cable sections · DEMO ONLY"
-        } else {
-            "Cable flow demo paused · building unchanged"
-        })
-        startRendering()
-    }
-
-    /** Each private instance is bound to one short tube section INSIDE the GLB. */
-    private fun installCableMaterials() {
-        val viewer = modelViewer ?: return
-        val rm = viewer.engine.renderableManager
-        for ((entity, name) in renderableNames) {
-            val match = cableNamePattern.matchEntire(name) ?: continue
-            val route = cableRoutes[match.groupValues[1]] ?: continue
-            val index = match.groupValues[2].toIntOrNull() ?: continue
-            val routeCounts = when (match.groupValues[1]) {
-                "wire_mdb_to_floor_2_riser" -> 14
-                "floor_2_wire_db_to_junction" -> 31
-                "floor_2_wire_junction_to_room_1" -> 7
-                "floor_2_wire_junction_to_room_2" -> 18
-                else -> continue
-            }
-            val instance = rm.getInstance(entity)
-            if (instance == 0) continue
-            for (primitive in 0 until rm.getPrimitiveCount(instance)) {
-                val original = rm.getMaterialInstanceAt(instance, primitive) ?: continue
-                val material = original.material
-                if (!material.hasParameter("emissiveFactor")) continue
-                val lit = material.createInstance()
-                try {
-                    if (material.hasParameter("baseColorFactor")) {
-                        // Keep the physical conduit dark between travelling pulses.
-                        // The frame loop raises BOTH base colour and emissive intensity
-                        // so the pulse remains visible in a small Android preview.
-                        lit.setParameter("baseColorFactor", Colors.RgbaType.LINEAR,
-                            0.08f, 0.16f, 0.10f, 1f)
-                    }
-                    if (material.hasParameter("metallicFactor")) {
-                        lit.setParameter("metallicFactor", 0.2f)
-                    }
-                    if (material.hasParameter("roughnessFactor")) {
-                        lit.setParameter("roughnessFactor", 0.6f)
-                    }
-                    lit.setParameter("emissiveFactor", Colors.RgbType.LINEAR, 0f, 0f, 0f)
-                    rm.setMaterialInstanceAt(instance, primitive, lit)
-                    cableSections.add(CableSection(entity, primitive, original, lit,
-                        route.first + route.second * (index + 0.5f) / routeCounts,
-                        match.groupValues[1] == "wire_mdb_to_floor_2_riser"))
-                } catch (error: Exception) {
-                    viewer.engine.destroyMaterialInstance(lit)
-                    Log.w(TAG, "Cannot animate cable section $name", error)
-                }
-            }
-        }
-        demoEnabled = cableSections.isNotEmpty()
-        demoStartNanos = 0L
-        Log.i(TAG, "Phase 7C wired cable segments=${cableSections.size} (demo only)")
-        if (cableSections.isEmpty()) {
-            Log.w(TAG, "Physical cable animation disabled: no matching GLB renderables or materials")
-        }
-    }
-
-    /** Restore glTFio ownership BEFORE destroying our temporary material instances. */
-    private fun releaseCableMaterials() {
-        val viewer = modelViewer ?: run { cableSections.clear(); return }
-        val rm = viewer.engine.renderableManager
-        for (section in cableSections) {
-            val instance = rm.getInstance(section.entity)
-            if (instance != 0) {
-                rm.setMaterialInstanceAt(instance, section.primitive, section.original)
-            }
-        }
-        for (section in cableSections) {
-            viewer.engine.destroyMaterialInstance(section.animated)
-        }
-        cableSections.clear()
-        demoEnabled = false
-    }
-
-    /** Soft pulse travels from MDB to Floor 2 DB, then splits to both room lamps. */
-    private fun updateEnergyDemo(frameTimeNanos: Long) {
-        if (cableSections.isEmpty()) return
-        if (lastDemoEmissionNanos != 0L &&
-            frameTimeNanos - lastDemoEmissionNanos < demoMaterialIntervalNanos) return
-        lastDemoEmissionNanos = frameTimeNanos
-        if (demoStartNanos == 0L) demoStartNanos = frameTimeNanos
-        val seconds = (frameTimeNanos - demoStartNanos).toFloat() / 1_000_000_000f
-        // Each pulse is intentionally longer and slower than Phase 7C's.
-        // A short, dim pulse on a 7.4 cm tube can be imperceptible when the
-        // whole building is shown in a small embedded mobile viewer.
-        val spacing = 4.4f // meters between successive pulses
-        val head = (seconds * 1.65f) % spacing // visibly travelling, not flashing
-        val supply = if (cutawayFloor == 2 && cutawayTarget > 0f) {
-            smoothStep(roomSupplyProgress)
-        } else 1f
-        for (section in cableSections) {
-            // Floor 2 breaker stops downstream branches only; the main riser
-            // stays energized. The Demo toggle stops everything.
-            val enabled = if (demoEnabled) {
-                if (section.upstreamRiser) 1f else supply
-            } else 0f
-            val dx = ((section.distanceMeters - head) % spacing + spacing) % spacing
-            val nearest = min(dx, spacing - dx)
-            val weight = (1f - nearest / 1.15f).coerceIn(0f, 1f)
-            val pulse = enabled * smoothStep(weight)
-
-            // The bright lime base colour gives an obvious moving band even
-            // when HDR emissive values are subdued by tone mapping or exposure.
-            // These edits affect ONLY our private cable material instances.
-            val material = section.animated.material
-            if (material.hasParameter("baseColorFactor")) {
-                section.animated.setParameter("baseColorFactor", Colors.RgbaType.LINEAR,
-                    0.08f + 0.30f * pulse,
-                    0.16f + 0.82f * pulse,
-                    0.10f + 0.24f * pulse,
-                    1f)
-            }
-            section.animated.setParameter("emissiveFactor", Colors.RgbType.LINEAR,
-                1.2f * pulse, 8.0f * pulse, 1.8f * pulse)
-        }
-    }
-
-    /** Power toggles the two real Floor 2 GLB lamp diffusers. */
-    private fun installLampMaterials() {
-        val viewer = modelViewer ?: return
-        val rm = viewer.engine.renderableManager
-        for ((entity, name) in renderableNames) {
-            if (name != "floor_2_light_room_1_diffuser" &&
-                name != "floor_2_light_room_2_diffuser") continue
-            val instance = rm.getInstance(entity)
-            if (instance == 0) continue
-            for (primitive in 0 until rm.getPrimitiveCount(instance)) {
-                val original = rm.getMaterialInstanceAt(instance, primitive) ?: continue
-                val material = original.material
-                if (!material.hasParameter("emissiveFactor")) continue
-                val powered = material.createInstance()
-                try {
-                    if (material.hasParameter("baseColorFactor")) {
-                        powered.setParameter("baseColorFactor", Colors.RgbaType.LINEAR,
-                            0.72f, 0.78f, 0.62f, 1f)
-                    }
-                    if (material.hasParameter("roughnessFactor")) {
-                        powered.setParameter("roughnessFactor", 0.48f)
-                    }
-                    if (material.hasParameter("metallicFactor")) {
-                        powered.setParameter("metallicFactor", 0f)
-                    }
-                    powered.setParameter("emissiveFactor", Colors.RgbType.LINEAR,
-                        0.65f, 0.52f, 0.22f)
-                    rm.setMaterialInstanceAt(instance, primitive, powered)
-                    lampMaterials.add(LampMaterial(entity, primitive, original, powered))
-                } catch (error: Exception) {
-                    viewer.engine.destroyMaterialInstance(powered)
-                    Log.w(TAG, "Cannot animate lamp $name", error)
-                }
-            }
-        }
-        Log.i(TAG, "Floor 2 lamp diffuser instances=${lampMaterials.size}")
-    }
-
-    private fun setLampBrightness(level: Float) {
-        val p = level.coerceIn(0f, 1f)
-        for (lamp in lampMaterials) {
-            lamp.powered.setParameter("emissiveFactor", Colors.RgbType.LINEAR,
-                0.65f * p, 0.52f * p, 0.22f * p)
-        }
-    }
-
-    private fun releaseLampMaterials() {
-        val viewer = modelViewer ?: run { lampMaterials.clear(); return }
-        val rm = viewer.engine.renderableManager
-        for (lamp in lampMaterials) {
-            val instance = rm.getInstance(lamp.entity)
-            if (instance != 0) {
-                rm.setMaterialInstanceAt(instance, lamp.primitive, lamp.original)
-            }
-        }
-        for (lamp in lampMaterials) viewer.engine.destroyMaterialInstance(lamp.powered)
-        lampMaterials.clear()
     }
 
     // UNIVERSAL FLOOR / EQUIPMENT CONTROLLER
@@ -973,7 +465,6 @@ class NativeHouseView(
                 (2.0 * (mid - box.center[1]) / extent).coerceIn(-1.0, 1.0)
                 else 0.0
         } else cutawayFocusY = 0.0
-        roomSupplyControl?.visibility = View.GONE
         setBadgeText("Opening \${selected.meta.label}…")
         startRendering()
     }
@@ -1232,6 +723,50 @@ class NativeHouseView(
         Log.i(TAG, "Highlighted $highlighted GLB primitives for ${picked.label}")
     }
 
+/**
+ * Reports the loaded ModelPack's electrical configuration
+ * to the shared TypeScript engine.
+ */
+private inner class ModelPackLoadedEvent(
+    surfaceId: Int,
+    viewId: Int,
+    private val payload: WritableMap
+) : Event<ModelPackLoadedEvent>(surfaceId, viewId) {
+
+    override fun getEventName(): String = "onModelPackLoaded"
+
+    override fun getEventData(): WritableMap = payload
+}
+
+    private fun emitModelPackLoaded(
+        modelId: String,
+        electricalNetworkJson: String?
+    ) {
+        if (disposed || id <= 0) return
+
+        val payload = Arguments.createMap().apply {
+            putString("modelId", modelId)
+            putString("electricalNetworkJson", electricalNetworkJson ?: "")
+        }
+
+        val event = ModelPackLoadedEvent(
+            UIManagerHelper.getSurfaceId(reactContext),
+            id,
+            payload
+        )
+
+        UIManagerHelper.getEventDispatcherForReactTag(
+            reactContext,
+            id
+        )?.dispatchEvent(event)
+
+        Log.i(
+            TAG,
+            "MODEL_PACK_EVENT: model=$modelId electricalNetwork=${!electricalNetworkJson.isNullOrBlank()}"
+        )
+    }
+
+
     /**
      * React Native receives a floor ID, never a continuous camera-move event.
      * No live energy reading is inferred from the selected geometry.
@@ -1321,8 +856,7 @@ class NativeHouseView(
         for (entity in asset.renderableEntities) {
             asset.getName(entity)?.let { renderableNames[entity] = it }
         }
-        Log.i(TAG, "Cached ${renderableNames.size} GLB renderables; " +
-            "circuit segments present=${renderableNames.values.count { cableNamePattern.matches(it) }}")
+        Log.i(TAG, "Cached ${renderableNames.size} GLB renderables")
     }
 
     override fun onAttachedToWindow() {
@@ -1354,15 +888,9 @@ class NativeHouseView(
         // Restore original materials and transforms before unloading.
         clearHighlight()
         resetCutaway()
-        releaseLampMaterials()
-        releaseCableMaterials()
-        releaseRoomLights()
 
-        // Stop model-specific animations.
-        demoEnabled = false
-        demoStartNanos = 0L
+        // Reset floor-transition animation on model replacement.
         previousCutawayFrame = 0L
-        lastSupplyFrameNanos = 0L
 
         // Clear model-specific identity and selection state.
         universalFloorBar?.let { removeView(it) }
@@ -1374,7 +902,6 @@ class NativeHouseView(
         roofRenderableEntities.clear()
         universalMetadata = null
         renderableNames.clear()
-        loadedModelId = null
         selectedFloor = -1
 
         Log.i(TAG, "Previous ModelPack state cleared")
@@ -1396,8 +923,6 @@ class NativeHouseView(
                 stopRendering()
                 clearHighlight()
                 resetCutaway()
-                releaseLampMaterials()
-                releaseCableMaterials()
                 releaseExtras()
             }
         })
@@ -1420,8 +945,6 @@ class NativeHouseView(
             stopRendering()
             clearHighlight()
             resetCutaway()
-            releaseLampMaterials()
-            releaseCableMaterials()
             releaseExtras()
             // Detaching the SurfaceView also releases ModelViewer's engine.
             removeView(surface)
@@ -1599,9 +1122,7 @@ class NativeHouseView(
     override fun doFrame(frameTimeNanos: Long) {
         if (!running) return
         applyQueuedModelIfReady()
-        updateEnergyDemo(frameTimeNanos)
         updateCutaway(frameTimeNanos)
-        updateRoomSupply(frameTimeNanos)
         modelViewer?.render(frameTimeNanos)
         if (running) choreographer.postFrameCallback(this)
     }
@@ -1614,10 +1135,8 @@ class NativeHouseView(
     override fun onHostPause() {
         hostActive = false
         stopRendering()
-        // Start a fresh gentle pulse when the user returns to this screen.
-        demoStartNanos = 0L
+        // Resume floor transitions from a fresh frame delta.
         previousCutawayFrame = 0L
-        lastSupplyFrameNanos = 0L
     }
 
     override fun onHostDestroy() {
@@ -1679,8 +1198,6 @@ class NativeHouseView(
         universalMetadata = null
         universalFloorBar = null
         selectionBadge = null
-        demoToggle = null
-        roomSupplyControl = null
     }
 
     fun dispose() {

@@ -50,24 +50,28 @@ class NativeHouseViewManager(
         view.setFlowStateJson(value)
     }
 
-    override fun getExportedCustomBubblingEventTypeConstants(): Map<String, Any> =
-        mapOf(
-            "onFloorSelected" to mapOf(
-                "phasedRegistrationNames" to mapOf(
-                    "bubbled" to "onFloorSelected",
-                    "captured" to "onFloorSelectedCapture"
-                )
-            ),
-            "onObjectSelected" to mapOf(
-                "phasedRegistrationNames" to mapOf(
-                    "bubbled" to "onObjectSelected",
-                    "captured" to "onObjectSelectedCapture"
-                )
+
+    override fun getExportedCustomBubblingEventTypeConstants():
+    Map<String, Any> =
+    mapOf(
+        "onFloorSelected" to mapOf(
+            "phasedRegistrationNames" to mapOf(
+                "bubbled" to "onFloorSelected",
+                "captured" to "onFloorSelectedCapture"
+            )
+        ),
+        "onObjectSelected" to mapOf(
+            "phasedRegistrationNames" to mapOf(
+                "bubbled" to "onObjectSelected",
+                "captured" to "onObjectSelectedCapture"
+            )
+        ),
+        "onModelPackLoaded" to mapOf(
+            "phasedRegistrationNames" to mapOf(
+                "bubbled" to "onModelPackLoaded",
+                "captured" to "onModelPackLoadedCapture"
             )
         )
+    )
 
-    override fun onDropViewInstance(view: NativeHouseView) {
-        view.dispose()
-        super.onDropViewInstance(view)
-    }
 }

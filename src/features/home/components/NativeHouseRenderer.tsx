@@ -1,6 +1,10 @@
 
 import React from 'react';
-import type {CodegenTypes, StyleProp, ViewStyle} from 'react-native';
+import type {
+  CodegenTypes,
+  StyleProp,
+  ViewStyle,
+} from 'react-native';
 
 import SWYTCHONativeHouse from '../../../../specs/SWYTCHONativeHouseNativeComponent';
 
@@ -11,16 +15,29 @@ export type HouseObjectSelection = {
   floor: number;
 };
 
+// NEW: ModelPack information received from Kotlin.
+export type HouseModelPackLoaded = {
+  modelId: string;
+  electricalNetworkJson: string;
+};
+
 type Props = {
   cameraMode?: 'front' | 'top';
   selectedFloor?: number;
   modelPath?: string;
-
-  // NEW: Shared TypeScript electrical state.
   flowStateJson?: string;
 
   onFloorSelected?: (floor: number) => void;
-  onObjectSelected?: (selection: HouseObjectSelection) => void;
+
+  onObjectSelected?: (
+    selection: HouseObjectSelection
+  ) => void;
+
+  // NEW: Notify the parent when a ModelPack loads.
+  onModelPackLoaded?: (
+    result: HouseModelPackLoaded
+  ) => void;
+
   style?: StyleProp<ViewStyle>;
 };
 
@@ -28,12 +45,10 @@ export default function NativeHouseRenderer({
   cameraMode = 'front',
   selectedFloor = -1,
   modelPath,
-
-  // NEW
   flowStateJson,
-
   onFloorSelected,
   onObjectSelected,
+  onModelPackLoaded,
   style,
 }: Props) {
   return (
@@ -42,16 +57,23 @@ export default function NativeHouseRenderer({
       cameraMode={cameraMode}
       selectedFloor={selectedFloor as CodegenTypes.Int32}
       modelPath={modelPath}
-
-      // NEW: Forward the payload to Kotlin.
       flowStateJson={flowStateJson}
 
-      onFloorSelected={event =>
-        onFloorSelected?.(event.nativeEvent.floor)
-      }
-      onObjectSelected={event =>
-        onObjectSelected?.(event.nativeEvent)
-      }
+      onFloorSelected={event => {
+        onFloorSelected?.(event.nativeEvent.floor);
+      }}
+
+      onObjectSelected={event => {
+        onObjectSelected?.(event.nativeEvent);
+      }}
+
+      onModelPackLoaded={event => {
+        onModelPackLoaded?.({
+          modelId: event.nativeEvent.modelId,
+          electricalNetworkJson:
+            event.nativeEvent.electricalNetworkJson,
+        });
+      }}
     />
   );
 }
