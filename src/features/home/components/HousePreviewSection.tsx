@@ -1,4 +1,4 @@
-import React, {useEffect, useState} from 'react';
+import React, {useEffect, useMemo, useState} from 'react';
 import {useIsFocused} from '@react-navigation/native';
 import {
   BackHandler,
@@ -15,7 +15,30 @@ import {
   type TestUserId,
 } from '../data/modelPackRegistry';
 
+// Temporary House 2 fixture for bridge verification. In production, load the
+// electrical_network.json supplied by the selected ModelPack instead.
+import house2ElectricalJson from '../../three-d-engine/core/electrical/fixtures/house_002_electrical_network.json';
+import {
+  parseElectricalNetwork,
+  evaluateElectricalNetwork,
+} from '../../three-d-engine/core/electrical/electricalNetwork';
+import {stateFromPreset} from '../../three-d-engine/core/electrical/powerState';
+import {
+  createFlowStatePayload,
+  serializeFlowState,
+} from '../../three-d-engine/bridge/flowStatePayload';
+
 type CameraMode = 'front' | 'top';
+
+type FlowPresetId = 'normal' | 'grid_off' | 'ground_off' | 'first_off';
+const FLOW_PRESETS: ReadonlyArray<{id: FlowPresetId; label: string}> = [
+  {id: 'normal', label: 'Grid ON'},
+  {id: 'grid_off', label: 'Grid OFF'},
+  {id: 'ground_off', label: 'Ground OFF'},
+  {id: 'first_off', label: 'First OFF'},
+];
+
+const HOUSE2_NETWORK = parseElectricalNetwork(house2ElectricalJson, 'house_002');
 
 const TEST_USERS: TestUserId[] = [
   'user1',
@@ -39,6 +62,19 @@ export default function HousePreviewSection() {
   const [selectedFloor, setSelectedFloor] = useState(-1);
   const [selectedObject, setSelectedObject] =
     useState<HouseObjectSelection | null>(null);
+  const [flowPreset, setFlowPreset] = useState<FlowPresetId>('normal');
+
+  // Only House 2 has a verified test electrical graph today. Derive the
+  // native payload from shared TypeScript; never calculate it in the UI.
+  const house2Flow = useMemo(() => {
+    if (activeUser !== 'user2') return null;
+    const state = stateFromPreset(HOUSE2_NETWORK, flowPreset);
+    const snapshot = evaluateElectricalNetwork(HOUSE2_NETWORK, state);
+    return {
+      json: serializeFlowState(createFlowStatePayload(HOUSE2_NETWORK, snapshot)),
+      activeConnections: snapshot.energizedConnectionIds.size,
+    };
+  }, [activeUser, flowPreset]);
 
   // React Navigation may keep Home mounted while another tab is active.
   // Unmount the native SurfaceView on blur and create a fresh ModelViewer on focus.
@@ -87,6 +123,7 @@ export default function HousePreviewSection() {
     setSelectedFloor(-1);
     setSelectedObject(null);
     setMode('front');
+    setFlowPreset('normal');
     setActiveUser(user);
   };
 
@@ -131,6 +168,32 @@ export default function HousePreviewSection() {
         <Text style={styles.modelNameText}>Model: {modelFileName}</Text>
       </View>
 
+      {/* House 2 only: temporary controls for the shared electrical bridge. */}
+      {activeUser === 'user2' && house2Flow ? (
+        <View style={styles.flowDemo}>
+          <Text style={styles.flowDemoTitle}>HOUSE 2 · ELECTRICAL SIMULATION</Text>
+          <View style={styles.flowPresetRow}>
+            {FLOW_PRESETS.map(preset => (
+              <Pressable
+                key={preset.id}
+                accessibilityRole="button"
+                accessibilityLabel={preset.label}
+                accessibilityState={{selected: flowPreset === preset.id}}
+                onPress={() => setFlowPreset(preset.id)}
+                style={[
+                  styles.flowPresetButton,
+                  flowPreset === preset.id && styles.flowPresetSelected,
+                ]}>
+                <Text style={styles.flowPresetText}>{preset.label}</Text>
+              </Pressable>
+            ))}
+          </View>
+          <Text style={styles.flowDemoStatus}>
+            {house2Flow.activeConnections} / {HOUSE2_NETWORK.connections.length} connections energized · simulation only
+          </Text>
+        </View>
+      ) : null}
+
       {/* BUILDING HEADER */}
       <View style={styles.headingRow}>
         <View style={styles.headingText}>
@@ -168,6 +231,7 @@ export default function HousePreviewSection() {
         {isFocused ? (
           <NativeHouseRenderer
             modelPath={selectedModelPackUrl}
+            flowStateJson={house2Flow?.json}
             style={styles.viewer}
             cameraMode={mode}
             selectedFloor={selectedFloor}
@@ -270,6 +334,48 @@ const styles = StyleSheet.create({
   section: {
     marginTop: 12,
     marginBottom: 12,
+  },
+  flowDemo: {
+    marginBottom: 12,
+    padding: 12,
+    backgroundColor: '#142A24',
+    borderWidth: 1,
+    borderColor: '#2C5140',
+    borderRadius: 10,
+  },
+  flowDemoTitle: {
+    color: '#A9E7BC',
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 0.8,
+    marginBottom: 9,
+  },
+  flowPresetRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 7,
+  },
+  flowPresetButton: {
+    backgroundColor: '#254136',
+    borderColor: '#36564A',
+    borderWidth: 1,
+    paddingVertical: 8,
+    paddingHorizontal: 10,
+    borderRadius: 8,
+  },
+  flowPresetSelected: {
+    backgroundColor: '#347C57',
+    borderColor: '#75DE9C',
+  },
+  flowPresetText: {
+    color: '#F0FFF7',
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  flowDemoStatus: {
+    color: '#AFCDB9',
+    fontSize: 11,
+    marginTop: 9,
   },
   selectorTitle: {
     color: '#98B9A6',

@@ -16,6 +16,7 @@ type ObjectSelectedEvent = Readonly<{
 export interface NativeProps extends ViewProps {
   cameraMode?: string;
   selectedFloor?: CodegenTypes.Int32;
+  flowStateJson?: string;
 
   // Absolute local path to an extracted GLB file.
   modelPath?: string;

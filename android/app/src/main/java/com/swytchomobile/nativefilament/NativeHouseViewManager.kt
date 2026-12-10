@@ -42,6 +42,13 @@ class NativeHouseViewManager(
     override fun setModelPath(view: NativeHouseView, value: String?) {
         view.setModelPath(value)
     }
+    @ReactProp(name = "flowStateJson")
+    override fun setFlowStateJson(
+        view: NativeHouseView,
+        value: String?
+    ) {
+        view.setFlowStateJson(value)
+    }
 
     override fun getExportedCustomBubblingEventTypeConstants(): Map<String, Any> =
         mapOf(

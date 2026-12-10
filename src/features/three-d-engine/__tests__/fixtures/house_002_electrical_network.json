@@ -1,0 +1,405 @@
+{
+  "schemaVersion": 1,
+  "modelId": "house_002",
+  "purpose": "native_filament_visible_electricity_flow_prototype",
+  "evidenceStatus": "synthetic_demo_topology; NOT verified from property wiring; NOT measured live electrical current",
+  "geometryCoordinateSpace": "glTF_scene_world_Y_up",
+  "anchors": [
+    {
+      "id": "grid_in",
+      "gltfNodeName": "swytcho_anchor_grid_in",
+      "position": [
+        -8.65,
+        1.05,
+        7.0
+      ],
+      "kind": "grid",
+      "level": "external",
+      "placementVerification": "illustrative_position"
+    },
+    {
+      "id": "meter_main",
+      "gltfNodeName": "swytcho_anchor_meter_main",
+      "position": [
+        -5.85,
+        1.15,
+        6.4
+      ],
+      "kind": "meter",
+      "level": "ground",
+      "placementVerification": "illustrative_position"
+    },
+    {
+      "id": "panel_main",
+      "gltfNodeName": "swytcho_anchor_panel_main",
+      "position": [
+        -3.15,
+        1.15,
+        5.45
+      ],
+      "kind": "panel",
+      "level": "ground",
+      "placementVerification": "illustrative_position"
+    },
+    {
+      "id": "riser_base",
+      "gltfNodeName": "swytcho_anchor_riser_base",
+      "position": [
+        0.0,
+        1.3,
+        5.43
+      ],
+      "kind": "junction",
+      "level": "ground",
+      "placementVerification": "illustrative_position"
+    },
+    {
+      "id": "floor_ground_distribution",
+      "gltfNodeName": "swytcho_anchor_floor_ground_distribution",
+      "position": [
+        3.9,
+        1.3,
+        5.43
+      ],
+      "kind": "floor_distribution",
+      "level": "ground",
+      "placementVerification": "illustrative_position"
+    },
+    {
+      "id": "riser_first",
+      "gltfNodeName": "swytcho_anchor_riser_first",
+      "position": [
+        0.0,
+        4.18,
+        5.43
+      ],
+      "kind": "junction",
+      "level": "first",
+      "placementVerification": "illustrative_position"
+    },
+    {
+      "id": "floor_first_distribution",
+      "gltfNodeName": "swytcho_anchor_floor_first_distribution",
+      "position": [
+        3.9,
+        4.18,
+        5.43
+      ],
+      "kind": "floor_distribution",
+      "level": "first",
+      "placementVerification": "illustrative_position"
+    },
+    {
+      "id": "ev_charger",
+      "gltfNodeName": "swytcho_anchor_ev_charger",
+      "position": [
+        -3.631,
+        0.047,
+        6.282
+      ],
+      "kind": "ev",
+      "level": "ground",
+      "placementVerification": "illustrative_position"
+    },
+    {
+      "id": "water_pump",
+      "gltfNodeName": "swytcho_anchor_water_pump",
+      "position": [
+        8.969,
+        0.047,
+        6.282
+      ],
+      "kind": "pump",
+      "level": "ground",
+      "placementVerification": "illustrative_position"
+    },
+    {
+      "id": "dg_generator",
+      "gltfNodeName": "swytcho_anchor_dg_generator",
+      "position": [
+        5.469,
+        0.047,
+        6.282
+      ],
+      "kind": "dg",
+      "level": "ground",
+      "placementVerification": "illustrative_position"
+    },
+    {
+      "id": "solar_output",
+      "gltfNodeName": "swytcho_anchor_solar_output",
+      "position": [
+        1.269,
+        6.183,
+        -1.083
+      ],
+      "kind": "solar",
+      "level": "roof",
+      "placementVerification": "illustrative_position"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "grid",
+      "kind": "supply",
+      "anchor": "grid_in"
+    },
+    {
+      "id": "meter_main",
+      "kind": "meter",
+      "anchor": "meter_main"
+    },
+    {
+      "id": "panel_main",
+      "kind": "panel",
+      "anchor": "panel_main"
+    },
+    {
+      "id": "riser_base",
+      "kind": "junction",
+      "anchor": "riser_base"
+    },
+    {
+      "id": "riser_first",
+      "kind": "junction",
+      "anchor": "riser_first"
+    },
+    {
+      "id": "floor_ground",
+      "kind": "load_group",
+      "floorId": "ground",
+      "anchor": "floor_ground_distribution"
+    },
+    {
+      "id": "floor_first",
+      "kind": "load_group",
+      "floorId": "first",
+      "anchor": "floor_first_distribution"
+    },
+    {
+      "id": "ev",
+      "kind": "load",
+      "anchor": "ev_charger"
+    },
+    {
+      "id": "pump",
+      "kind": "load",
+      "anchor": "water_pump"
+    },
+    {
+      "id": "solar",
+      "kind": "alternate_source",
+      "anchor": "solar_output"
+    },
+    {
+      "id": "dg",
+      "kind": "alternate_source",
+      "anchor": "dg_generator"
+    }
+  ],
+  "connections": [
+    {
+      "id": "grid_to_meter",
+      "from": "grid",
+      "to": "meter_main",
+      "anchorPath": [
+        "grid_in",
+        "meter_main"
+      ],
+      "direction": "illustrative_supply_direction",
+      "verification": "simulated_route_not_real_wiring",
+      "sourceId": "grid"
+    },
+    {
+      "id": "meter_to_panel",
+      "from": "meter_main",
+      "to": "panel_main",
+      "anchorPath": [
+        "meter_main",
+        "panel_main"
+      ],
+      "direction": "illustrative_supply_direction",
+      "verification": "simulated_route_not_real_wiring"
+    },
+    {
+      "id": "panel_to_riser",
+      "from": "panel_main",
+      "to": "riser_base",
+      "anchorPath": [
+        "panel_main",
+        "riser_base"
+      ],
+      "direction": "illustrative_supply_direction",
+      "verification": "simulated_route_not_real_wiring"
+    },
+    {
+      "id": "ground_floor_branch",
+      "from": "riser_base",
+      "to": "floor_ground",
+      "anchorPath": [
+        "riser_base",
+        "floor_ground_distribution"
+      ],
+      "direction": "illustrative_supply_direction",
+      "verification": "simulated_route_not_real_wiring",
+      "switchId": "breaker_ground"
+    },
+    {
+      "id": "riser_to_first",
+      "from": "riser_base",
+      "to": "riser_first",
+      "anchorPath": [
+        "riser_base",
+        "riser_first"
+      ],
+      "direction": "illustrative_supply_direction",
+      "verification": "simulated_route_not_real_wiring"
+    },
+    {
+      "id": "first_floor_branch",
+      "from": "riser_first",
+      "to": "floor_first",
+      "anchorPath": [
+        "riser_first",
+        "floor_first_distribution"
+      ],
+      "direction": "illustrative_supply_direction",
+      "verification": "simulated_route_not_real_wiring",
+      "switchId": "breaker_first"
+    },
+    {
+      "id": "ev_branch",
+      "from": "panel_main",
+      "to": "ev",
+      "anchorPath": [
+        "panel_main",
+        "ev_charger"
+      ],
+      "direction": "illustrative_supply_direction",
+      "verification": "simulated_route_not_real_wiring",
+      "switchId": "breaker_ev"
+    },
+    {
+      "id": "pump_branch",
+      "from": "panel_main",
+      "to": "pump",
+      "anchorPath": [
+        "panel_main",
+        "riser_base",
+        "water_pump"
+      ],
+      "direction": "illustrative_supply_direction",
+      "verification": "simulated_route_not_real_wiring",
+      "switchId": "breaker_pump"
+    },
+    {
+      "id": "solar_feed",
+      "from": "solar",
+      "to": "panel_main",
+      "anchorPath": [
+        "solar_output",
+        "riser_first",
+        "riser_base",
+        "panel_main"
+      ],
+      "direction": "illustrative_supply_direction",
+      "verification": "simulated_route_not_real_wiring",
+      "switchId": "solar_inverter",
+      "sourceId": "solar"
+    },
+    {
+      "id": "dg_feed",
+      "from": "dg",
+      "to": "panel_main",
+      "anchorPath": [
+        "dg_generator",
+        "panel_main"
+      ],
+      "direction": "illustrative_supply_direction",
+      "verification": "simulated_route_not_real_wiring",
+      "switchId": "dg_transfer",
+      "sourceId": "dg"
+    }
+  ],
+  "simulationPresets": [
+    {
+      "id": "normal",
+      "label": "Grid ON, both floors supplied",
+      "availableSources": [
+        "grid"
+      ],
+      "closedSwitches": [
+        "breaker_ground",
+        "breaker_first"
+      ],
+      "expectedEnergizedEdges": [
+        "grid_to_meter",
+        "meter_to_panel",
+        "panel_to_riser",
+        "ground_floor_branch",
+        "riser_to_first",
+        "first_floor_branch"
+      ]
+    },
+    {
+      "id": "grid_off",
+      "label": "Grid outage, no alternate source",
+      "availableSources": [],
+      "closedSwitches": [
+        "breaker_ground",
+        "breaker_first"
+      ],
+      "expectedEnergizedEdges": []
+    },
+    {
+      "id": "ground_off",
+      "label": "Only ground floor isolated",
+      "availableSources": [
+        "grid"
+      ],
+      "closedSwitches": [
+        "breaker_first"
+      ],
+      "expectedEnergizedEdges": [
+        "grid_to_meter",
+        "meter_to_panel",
+        "panel_to_riser",
+        "riser_to_first",
+        "first_floor_branch"
+      ]
+    },
+    {
+      "id": "first_off",
+      "label": "Only first floor isolated",
+      "availableSources": [
+        "grid"
+      ],
+      "closedSwitches": [
+        "breaker_ground"
+      ],
+      "expectedEnergizedEdges": [
+        "grid_to_meter",
+        "meter_to_panel",
+        "panel_to_riser",
+        "ground_floor_branch",
+        "riser_to_first"
+      ]
+    }
+  ],
+  "renderStyle": {
+    "energizedColor": "#32E1C0",
+    "deenergizedColor": "#637579",
+    "faultColor": "#F36B6B",
+    "pulseSpeedSceneUnitsPerSecond": 2.5,
+    "tubeRadiusSceneUnits": 0.028,
+    "pulseSizeSceneUnits": 0.075,
+    "depthTest": true
+  },
+  "runtimeRequirements": [
+    "Loader must read electrical_network.json and map anchor names to Filament entity transforms",
+    "Renderer must generate visible tube/segment geometry and moving pulses; anchor nodes have no visible meshes",
+    "Simulator must calculate reachable energized edges respecting source and breaker states",
+    "Do not use animated pulses as evidence of measured electrical current",
+    "When backend data is unavailable, label the visualization SIMULATION"
+  ]
+}

@@ -17,16 +17,15 @@ import {useSafeAreaInsets} from 'react-native-safe-area-context';
 
 import {useDayNightTheme} from '../../../theme/DayNightTheme';
 import BuildingGlassOverlay from '../components/BuildingGlassOverlay';
-import HeroEnergyCard from '../components/HeroEnergyCard';
-import HousePreviewSection from '../components/HousePreviewSection';
-import SolarAndEVSection from '../components/SolarAndEVSection';
-import UsageInsightsCard from '../components/UsageInsightsCard';
 
-type HomeRow = 'native-house' | 'hero' | 'solar-ev' | 'usage';
+import HousePreviewSection from '../components/HousePreviewSection';
+
+
+type HomeRow = 'native-house';
 
 // Only the native Google Filament house is mounted.
 // The existing dashboard sections stay in their original relative order.
-const HOME_ROWS: HomeRow[] = ['native-house', 'hero', 'solar-ev', 'usage'];
+const HOME_ROWS: HomeRow[] = ['native-house'];
 
 export default function HomeScreen() {
   const {colors} = useDayNightTheme();
@@ -100,36 +99,19 @@ export default function HomeScreen() {
     viewportHeight * 2,
     contentHeight > 0 ? contentHeight - glassTop + 28 : 0,
   );
-
   const renderItem = useCallback(
     ({item}: ListRenderItemInfo<HomeRow>) => {
       switch (item) {
         case 'native-house':
           return <HousePreviewSection />;
-        case 'hero':
-          return <HeroEnergyCard />;
-        case 'solar-ev':
-          return <SolarAndEVSection />;
-        case 'usage':
-          return (
-            <View style={styles.insightsStart}>
-              <View style={styles.headingRow}>
-                <Text style={[styles.sectionHeading, {color: colors.text}]}>
-                  Building Insights
-                </Text>
-                <Text style={[styles.meta, {color: colors.secondaryText}]}>
-                  ENERGY & SYSTEMS
-                </Text>
-              </View>
-              <UsageInsightsCard />
-            </View>
-          );
+
         default:
           return null;
       }
     },
-    [colors.text, colors.secondaryText],
+    [],
   );
+
 
   return (
     <View
@@ -166,14 +148,14 @@ export default function HomeScreen() {
             <View style={styles.headerCopy}>
               <Text style={styles.eyebrow}>SWYTCHO · BUILDING</Text>
               <Text style={styles.heading}>Your Building</Text>
-              <Text style={styles.description}>G + 3 · Puri, Odisha</Text>
+              <Text style={styles.description}>Universal 3D ModelPack Viewer</Text>
               <Text style={styles.conceptNote}>
                 ARCHITECTURAL CONCEPT PREVIEW
               </Text>
             </View>
             <View style={styles.scrollHintWrap}>
               <Text style={styles.scrollHint}>
-                EXPLORE YOUR BUILDING · SWIPE UP FOR ENERGY ANALYTICS ↑
+                EXPLORE BUILDINGS · SELECT FLOORS · TEST ELECTRICAL FLOW
               </Text>
             </View>
           </View>

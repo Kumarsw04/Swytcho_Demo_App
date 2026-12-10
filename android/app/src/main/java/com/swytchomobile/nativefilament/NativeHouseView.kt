@@ -66,12 +66,15 @@ class NativeHouseView(
     private var sunEntity = 0
     private var skybox: Skybox? = null
     private var modelPath: String? = null
+    // Latest electrical-flow state received from the shared TypeScript engine.
+    private var pendingFlowStatePayload: String? = null
     private var modelRequestVersion = 0L
     private var loadedModelId: String? = null
     private var queuedModel: UniversalModelPackLoader.LoadedPack? = null
     private var queuedModelVersion = -1L
     private var loadingSource: String? = null
     private var loadingVersion = -1L
+
 
     /** Called by React Native when the active test user changes. */
     fun setModelPath(value: String?) {
@@ -86,6 +89,39 @@ class NativeHouseView(
         // The actual glTF replacement happens on the main render thread.
         requestSelectedModel()
     }
+
+    /** Receives flow state through the React Native Codegen view prop. */
+
+    fun setFlowStateJson(value: String?) {
+        if (disposed || pendingFlowStatePayload == value) return
+
+        pendingFlowStatePayload = value
+
+        if (value.isNullOrBlank()) {
+            Log.i(TAG, "FLOW_BRIDGE: No electrical payload")
+            return
+        }
+
+        try {
+            val payload = org.json.JSONObject(value)
+            val modelId = payload.optString("modelId")
+            val cables = payload.optJSONArray("cables")
+            val total = cables?.length() ?: 0
+
+            val energized = (0 until total).count { index ->
+                cables?.optJSONObject(index)
+                    ?.optBoolean("energized", false) == true
+            }
+
+            Log.i(
+                TAG,
+                "FLOW_BRIDGE: model=$modelId energized=$energized/$total"
+            )
+        } catch (error: Exception) {
+            Log.e(TAG, "FLOW_BRIDGE: Invalid electrical payload", error)
+        }
+    }
+
 
     private fun requestSelectedModel() {
         val source = modelPath ?: return
@@ -155,7 +191,7 @@ class NativeHouseView(
             Log.e(TAG, "ModelPack scene replacement failed: ${pack.modelId}", error)
         }
     }
-    
+
     // ModelPack bytes and V2 metadata are read together by UniversalModelPackLoader.
     // Direct GLB selection plus Phase 7C physical cable meshes with emissive pulses.
     // No runtime-created overlay lines or Python dependency.
