@@ -9,18 +9,16 @@ import {
 } from 'react-native';
 
 import NativeHouseRenderer from './NativeHouseRenderer';
-import type {HouseObjectSelection} from './NativeHouseRenderer';
+import type {HouseModelPackLoaded, HouseObjectSelection} from './NativeHouseRenderer';
 import {
   getModelPackUrl,
   type TestUserId,
 } from '../data/modelPackRegistry';
 
-// Temporary House 2 fixture for bridge verification. In production, load the
-// electrical_network.json supplied by the selected ModelPack instead.
-import house2ElectricalJson from '../../three-d-engine/core/electrical/fixtures/house_002_electrical_network.json';
 import {
   parseElectricalNetwork,
   evaluateElectricalNetwork,
+  type ElectricalNetwork,
 } from '../../three-d-engine/core/electrical/electricalNetwork';
 import {stateFromPreset} from '../../three-d-engine/core/electrical/powerState';
 import {
@@ -30,15 +28,31 @@ import {
 
 type CameraMode = 'front' | 'top';
 
-type FlowPresetId = 'normal' | 'grid_off' | 'ground_off' | 'first_off';
-const FLOW_PRESETS: ReadonlyArray<{id: FlowPresetId; label: string}> = [
-  {id: 'normal', label: 'Grid ON'},
-  {id: 'grid_off', label: 'Grid OFF'},
-  {id: 'ground_off', label: 'Ground OFF'},
-  {id: 'first_off', label: 'First OFF'},
-];
+// Display names are for the test screen only. Simulation presets are read
+// dynamically from whichever ModelPack supplies electrical_network.json.
+const PRESET_LABELS: Readonly<Record<string, string>> = {
+  normal: 'Grid ON',
+  grid_off: 'Grid OFF',
+  ground_off: 'Ground OFF',
+  first_off: 'First OFF',
+};
 
-const HOUSE2_NETWORK = parseElectricalNetwork(house2ElectricalJson, 'house_002');
+// The six-user TEST registry has fixed model IDs. This mapping belongs to the
+// test harness, not the shared engine; it rejects delayed events from a model
+// that is no longer selected. A production registry should expose modelId.
+const EXPECTED_MODEL_IDS: Readonly<Record<TestUserId, string>> = {
+  user1: 'house_001',
+  user2: 'house_002',
+  user3: 'house_003',
+  user4: 'house_004',
+  user5: 'house_005',
+  user6: 'house_006',
+};
+
+type LoadedElectricalNetwork = Readonly<{
+  user: TestUserId;
+  network: ElectricalNetwork;
+}>;
 
 const TEST_USERS: TestUserId[] = [
   'user1',
@@ -62,19 +76,66 @@ export default function HousePreviewSection() {
   const [selectedFloor, setSelectedFloor] = useState(-1);
   const [selectedObject, setSelectedObject] =
     useState<HouseObjectSelection | null>(null);
-  const [flowPreset, setFlowPreset] = useState<FlowPresetId>('normal');
+  const [flowPreset, setFlowPreset] = useState<string>('normal');
+  const [loadedElectrical, setLoadedElectrical] =
+    useState<LoadedElectricalNetwork | null>(null);
 
-  // Only House 2 has a verified test electrical graph today. Derive the
-  // native payload from shared TypeScript; never calculate it in the UI.
-  const house2Flow = useMemo(() => {
-    if (activeUser !== 'user2') return null;
-    const state = stateFromPreset(HOUSE2_NETWORK, flowPreset);
-    const snapshot = evaluateElectricalNetwork(HOUSE2_NETWORK, state);
+  // Never reuse a previous user's electrical network during a model switch.
+  const electricalNetwork =
+    loadedElectrical?.user === activeUser ? loadedElectrical.network : null;
+  const availablePresets = electricalNetwork?.simulationPresets ?? [];
+  const selectedPresetId =
+    availablePresets.find(preset => preset.id === flowPreset)?.id ??
+    availablePresets[0]?.id;
+
+  // The shared engine evaluates the loaded ModelPack's graph, not a fixture.
+  const electricalFlow = useMemo(() => {
+    if (!isFocused || !electricalNetwork || !selectedPresetId) return null;
+    const state = stateFromPreset(electricalNetwork, selectedPresetId);
+    const snapshot = evaluateElectricalNetwork(electricalNetwork, state);
     return {
-      json: serializeFlowState(createFlowStatePayload(HOUSE2_NETWORK, snapshot)),
+      json: serializeFlowState(
+        createFlowStatePayload(electricalNetwork, snapshot),
+      ),
       activeConnections: snapshot.energizedConnectionIds.size,
     };
-  }, [activeUser, flowPreset]);
+  }, [isFocused, electricalNetwork, selectedPresetId]);
+
+  const handleModelPackLoaded = ({
+    modelId,
+    electricalNetworkJson,
+  }: HouseModelPackLoaded) => {
+    // Model events are asynchronous; ignore results from a previous selection.
+    if (modelId !== EXPECTED_MODEL_IDS[activeUser]) {
+      console.warn('[SWYTCHO_ENGINE] Ignoring stale ModelPack event:', modelId);
+      return;
+    }
+
+    if (!electricalNetworkJson.trim()) {
+      setLoadedElectrical(null);
+      console.log('[SWYTCHO_ENGINE] ModelPack loaded:', modelId, 'network absent');
+      return;
+    }
+
+    try {
+      const network = parseElectricalNetwork(
+        JSON.parse(electricalNetworkJson),
+        modelId,
+      );
+      setLoadedElectrical({user: activeUser, network});
+      console.log(
+        '[SWYTCHO_ENGINE] ModelPack loaded:',
+        modelId,
+        'connections:',
+        network.connections.length,
+        'presets:',
+        network.simulationPresets.length,
+      );
+    } catch (error) {
+      setLoadedElectrical(null);
+      console.warn('[SWYTCHO_ENGINE] Invalid electrical network:', modelId, error);
+    }
+  };
 
   // React Navigation may keep Home mounted while another tab is active.
   // Unmount the native SurfaceView on blur and create a fresh ModelViewer on focus.
@@ -83,6 +144,7 @@ export default function HousePreviewSection() {
     if (!isFocused) {
       setSelectedFloor(-1);
       setSelectedObject(null);
+      setLoadedElectrical(null);
     }
   }, [isFocused]);
 
@@ -124,6 +186,7 @@ export default function HousePreviewSection() {
     setSelectedObject(null);
     setMode('front');
     setFlowPreset('normal');
+    setLoadedElectrical(null);
     setActiveUser(user);
   };
 
@@ -168,28 +231,36 @@ export default function HousePreviewSection() {
         <Text style={styles.modelNameText}>Model: {modelFileName}</Text>
       </View>
 
-      {/* House 2 only: temporary controls for the shared electrical bridge. */}
-      {activeUser === 'user2' && house2Flow ? (
+      {/* Show declared simulation presets for ANY ModelPack containing a graph. */}
+      {electricalNetwork ? (
         <View style={styles.flowDemo}>
-          <Text style={styles.flowDemoTitle}>HOUSE 2 · ELECTRICAL SIMULATION</Text>
+          <Text style={styles.flowDemoTitle}>
+            {electricalNetwork.modelId.toUpperCase()} · ELECTRICAL SIMULATION
+          </Text>
           <View style={styles.flowPresetRow}>
-            {FLOW_PRESETS.map(preset => (
-              <Pressable
-                key={preset.id}
-                accessibilityRole="button"
-                accessibilityLabel={preset.label}
-                accessibilityState={{selected: flowPreset === preset.id}}
-                onPress={() => setFlowPreset(preset.id)}
-                style={[
-                  styles.flowPresetButton,
-                  flowPreset === preset.id && styles.flowPresetSelected,
-                ]}>
-                <Text style={styles.flowPresetText}>{preset.label}</Text>
-              </Pressable>
-            ))}
+            {availablePresets.map(preset => {
+              const label = PRESET_LABELS[preset.id] ??
+                preset.id.replace(/_/g, ' ').toUpperCase();
+              return (
+                <Pressable
+                  key={preset.id}
+                  accessibilityRole="button"
+                  accessibilityLabel={label}
+                  accessibilityState={{selected: selectedPresetId === preset.id}}
+                  onPress={() => setFlowPreset(preset.id)}
+                  style={[
+                    styles.flowPresetButton,
+                    selectedPresetId === preset.id && styles.flowPresetSelected,
+                  ]}>
+                  <Text style={styles.flowPresetText}>{label}</Text>
+                </Pressable>
+              );
+            })}
           </View>
           <Text style={styles.flowDemoStatus}>
-            {house2Flow.activeConnections} / {HOUSE2_NETWORK.connections.length} connections energized · simulation only
+            {electricalFlow
+              ? `${electricalFlow.activeConnections} / ${electricalNetwork.connections.length} connections energized · simulation only`
+              : 'Electrical network loaded · no simulation presets declared'}
           </Text>
         </View>
       ) : null}
@@ -231,12 +302,13 @@ export default function HousePreviewSection() {
         {isFocused ? (
           <NativeHouseRenderer
             modelPath={selectedModelPackUrl}
-            flowStateJson={house2Flow?.json}
+            flowStateJson={electricalFlow?.json}
             style={styles.viewer}
             cameraMode={mode}
             selectedFloor={selectedFloor}
             onFloorSelected={handleFloorSelected}
             onObjectSelected={handleObjectSelected}
+            onModelPackLoaded={handleModelPackLoaded}
           />
         ) : null}
       </View>
