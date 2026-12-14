@@ -1,0 +1,91 @@
+name: SWYTCHO iOS Build Check
+
+# Run deliberately while we establish the iOS native implementation.
+# Later, add push / pull_request triggers once builds are reliable.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: swytcho-ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ios-build:
+    name: iOS simulator compile (unsigned)
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      CI: 'true'
+
+    steps:
+      - name: Check out SWYTCHO
+        uses: actions/checkout@v4
+
+      - name: Use Xcode 26
+        shell: bash
+        run: |
+          set -euo pipefail
+          # React Native 0.88 requires Xcode 26 or later.
+          XCODE_APP="$(find /Applications -maxdepth 1 -type d -name 'Xcode_26*.app' | sort -V | tail -n 1)"
+          if [[ -z "$XCODE_APP" ]]; then
+            echo 'No Xcode 26 installation found on this runner.' >&2
+            ls -d /Applications/Xcode*.app || true
+            exit 1
+          fi
+          sudo xcode-select --switch "$XCODE_APP/Contents/Developer"
+          xcodebuild -version
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.13.1'
+
+      - name: Install JavaScript dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f package-lock.json ]]; then
+            npm ci --no-audit --no-fund
+          else
+            echo 'package-lock.json is missing; using npm install for this first build.'
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Install CocoaPods dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          pod --version
+          cd ios
+          pod install
+          test -d SwytchoMobile.xcworkspace
+
+      - name: Print available Xcode schemes
+        run: xcodebuild -list -workspace ios/SwytchoMobile.xcworkspace
+
+      - name: Compile iOS simulator app (no signing)
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -workspace ios/SwytchoMobile.xcworkspace \
+            -scheme SwytchoMobile \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/swytcho-ios-derived" \
+            -jobs 2 \
+            CODE_SIGNING_ALLOWED=NO \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            build 2>&1 | tee "$RUNNER_TEMP/swytcho-xcodebuild.log"
+
+      - name: Upload diagnostic build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: swytcho-ios-build-log
+          path: ${{ runner.temp }}/swytcho-xcodebuild.log
+          if-no-files-found: ignore
+          retention-days: 7

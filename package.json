@@ -59,6 +59,11 @@
     "jsSrcsDir": "specs",
     "android": {
       "javaPackageName": "com.swytchomobile.nativefilament"
+    },
+    "ios": {
+      "componentProvider": {
+         "SWYTCHONativeHouse": "SWYTCHONativeHouseComponentView"
+      }
     }
   }
 }
