@@ -43,6 +43,9 @@ jobs:
         with:
           node-version: '22.13.1'
 
+      - name: Configure patches for macOS CI
+        run: npm pkg set "scripts.postinstall=patch-package --ignore-missing"
+
       - name: Install JavaScript dependencies
         shell: bash
         run: |
