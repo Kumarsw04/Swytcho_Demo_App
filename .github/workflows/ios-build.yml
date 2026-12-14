@@ -43,8 +43,17 @@ jobs:
         with:
           node-version: '22.13.1'
 
-      - name: Configure patches for macOS CI
-        run: npm pkg set "scripts.postinstall=patch-package --ignore-missing"
+      - name: Exclude unavailable Filament patch on iOS CI
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(patches/react-native-filament+*.patch)
+          if (( ${#files[@]} > 0 )); then
+            mkdir -p "$RUNNER_TEMP/swytcho-filament-patches"
+            mv "${files[@]}" "$RUNNER_TEMP/swytcho-filament-patches/"
+            echo "Excluded ${#files[@]} Filament patches for iOS CI"
+          fi
 
       - name: Install JavaScript dependencies
         shell: bash
