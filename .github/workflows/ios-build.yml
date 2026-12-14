@@ -15,7 +15,7 @@ concurrency:
 jobs:
   ios-build:
     name: iOS simulator compile (unsigned)
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 90
     env:
       CI: 'true'
