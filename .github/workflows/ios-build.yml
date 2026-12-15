@@ -95,6 +95,21 @@ jobs:
       - name: Print available Xcode schemes
         run: xcodebuild -list -workspace ios/SwytchoMobile.xcworkspace
 
+      - name: Link AVFoundation to SWYTCHO iOS app
+        shell: bash
+        run: |
+          ruby -r xcodeproj -e '
+            project = Xcodeproj::Project.open("ios/SwytchoMobile.xcodeproj")
+            target = project.targets.find { |t| t.name == "SwytchoMobile" }
+
+            abort "SWYTCHO iOS target not found" unless target
+
+            target.add_system_framework("AVFoundation")
+            project.save
+
+            puts "AVFoundation linked to SwytchoMobile"
+          '
+
       - name: Compile iOS simulator app (no signing)
         shell: bash
         run: |
