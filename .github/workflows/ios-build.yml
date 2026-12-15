@@ -95,20 +95,55 @@ jobs:
       - name: Print available Xcode schemes
         run: xcodebuild -list -workspace ios/SwytchoMobile.xcworkspace
 
-      - name: Link AVFoundation to SWYTCHO iOS app
+      - name: Register SWYTCHO native iOS view and AVFoundation
         shell: bash
         run: |
-          ruby -r xcodeproj -e '
-            project = Xcodeproj::Project.open("ios/SwytchoMobile.xcodeproj")
-            target = project.targets.find { |t| t.name == "SwytchoMobile" }
+          set -euo pipefail
 
-            abort "SWYTCHO iOS target not found" unless target
+          ruby -r xcodeproj <<'RUBY'
+          project = Xcodeproj::Project.open(
+            "ios/SwytchoMobile.xcodeproj"
+          )
 
-            target.add_system_framework("AVFoundation")
-            project.save
+          target = project.targets.find do |t|
+            t.name == "SwytchoMobile"
+          end
 
-            puts "AVFoundation linked to SwytchoMobile"
-          '
+          abort "SWYTCHO target not found" unless target
+
+          group = project.main_group.children.find do |g|
+            g.isa == "PBXGroup" && g.name == "SwytchoMobile"
+          end
+
+          abort "SWYTCHO source group not found" unless group
+
+          relative_path = "SwytchoMobile/Native3DEngine/SWYTCHONativeHouseComponentView.mm"
+
+          abort "Native view source missing" unless File.file?(
+            File.join("ios", relative_path)
+          )
+
+          file_ref = group.files.find do |f|
+            f.path == relative_path
+          end
+
+          file_ref ||= group.new_file(relative_path)
+
+          already_added = target.source_build_phase.files.any? do |f|
+            f.file_ref == file_ref
+          end
+
+          unless already_added
+            target.source_build_phase.add_file_reference(file_ref)
+          end
+
+          target.add_system_framework("AVFoundation")
+
+          project.save
+
+          puts "SWYTCHO Fabric native view registered"
+          puts "AVFoundation linked"
+          RUBY
 
       - name: Compile iOS simulator app (no signing)
         shell: bash
