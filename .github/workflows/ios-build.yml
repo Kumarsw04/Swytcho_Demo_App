@@ -106,9 +106,29 @@ jobs:
             -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath "$RUNNER_TEMP/swytcho-ios-derived" \
             -jobs 2 \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
             CODE_SIGNING_ALLOWED=NO \
             COMPILER_INDEX_STORE_ENABLE=NO \
             build 2>&1 | tee "$RUNNER_TEMP/swytcho-xcodebuild.log"
+
+      - name: Package iOS simulator app
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/swytcho-ios-derived/Build/Products/Debug-iphonesimulator/SwytchoMobile.app"
+          test -d "$APP"
+          lipo -archs "$APP/SwytchoMobile" | grep -qw arm64
+          cd "$(dirname "$APP")"
+          ditto -c -k --keepParent SwytchoMobile.app "$RUNNER_TEMP/SwytchoMobile-Simulator.zip"
+
+      - name: Upload iOS simulator app
+        uses: actions/upload-artifact@v4
+        with:
+          name: swytcho-ios-simulator
+          path: ${{ runner.temp }}/SwytchoMobile-Simulator.zip
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Upload diagnostic build log on failure
         if: failure()
