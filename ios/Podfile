@@ -17,6 +17,12 @@ end
 target 'SwytchoMobile' do
   config = use_native_modules!
 
+  # SWYTCHO universal native 3D engine
+  pod 'Filament/filament', '1.81.2'
+  pod 'Filament/gltfio_core', '1.81.2'
+  pod 'ZIPFoundation', '0.9.21'
+
+
   use_react_native!(
     :path => config[:reactNativePath],
     # An absolute path to your application root.

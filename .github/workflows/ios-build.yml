@@ -137,7 +137,28 @@ jobs:
             target.source_build_phase.add_file_reference(file_ref)
           end
 
+          # Register the universal ModelPack loader.
+          swift_path = "SwytchoMobile/Native3DEngine/SWYTCHOModelPackLoader.swift"
+
+          abort "SWYTCHO ModelPack loader missing" unless File.file?(
+            File.join("ios", swift_path)
+          )
+
+          swift_ref = group.files.find do |f|
+            f.path == swift_path
+          end
+
+          swift_ref ||= group.new_file(swift_path)
+
+          target.source_build_phase.add_file_reference(swift_ref, true)
+
+          puts "SWYTCHO universal ModelPack loader registered"
+
+
           target.add_system_framework("AVFoundation")
+          target.add_system_framework("Metal")
+          target.add_system_framework("MetalKit")
+          target.add_system_framework("QuartzCore")
 
           project.save
 
