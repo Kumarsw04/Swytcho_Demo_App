@@ -66,6 +66,23 @@ jobs:
             npm install --no-audit --no-fund
           fi
 
+      - name: Exclude legacy Worklets Core from iOS CI
+        shell: bash
+        run: |
+          cat > react-native.config.js <<'EOF'
+          module.exports = {
+            dependencies: {
+              'react-native-worklets-core': {
+                platforms: {
+                  ios: null,
+                },
+              },
+            },
+          };
+          EOF
+
+          node -e "const c = require('./react-native.config.js'); if (c.dependencies['react-native-worklets-core'].platforms.ios !== null) process.exit(1); console.log('Worklets Core iOS exclusion configured')"
+
       - name: Install CocoaPods dependencies
         shell: bash
         run: |
