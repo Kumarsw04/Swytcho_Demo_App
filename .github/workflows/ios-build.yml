@@ -4,6 +4,11 @@ name: SWYTCHO iOS Build Check
 # Later, add push / pull_request triggers once builds are reliable.
 on:
   workflow_dispatch:
+    inputs:
+      compilation_cache:
+        description: 'Reuse Xcode 26 compilation cache (experimental)'
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -182,7 +187,27 @@ jobs:
           puts "AVFoundation linked"
           RUBY
 
+      - name: Identify Xcode compilation cache toolchain
+        if: inputs.compilation_cache
+        id: xcode-cache-toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          fingerprint="$(xcodebuild -version | shasum -a 256 | cut -c1-16)"
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Xcode compilation cache
+        if: inputs.compilation_cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/swytcho-xcode-cas
+          key: swytcho-xcode-cas-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode-cache-toolchain.outputs.fingerprint }}-release-arm64-${{ hashFiles('ios/Podfile', 'ios/Podfile.lock', 'package-lock.json', 'package.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            swytcho-xcode-cas-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode-cache-toolchain.outputs.fingerprint }}-release-arm64-${{ hashFiles('ios/Podfile', 'ios/Podfile.lock', 'package-lock.json', 'package.json') }}-
+
       - name: Compile iOS simulator app (no signing)
+        env:
+          SWYTCHO_COMPILATION_CACHE: ${{ inputs.compilation_cache && 'YES' || 'NO' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -197,7 +222,20 @@ jobs:
             ONLY_ACTIVE_ARCH=NO \
             CODE_SIGNING_ALLOWED=NO \
             COMPILER_INDEX_STORE_ENABLE=NO \
+            COMPILATION_CACHE_ENABLE_CACHING="$SWYTCHO_COMPILATION_CACHE" \
+            COMPILATION_CACHE_CAS_PATH="$RUNNER_TEMP/swytcho-xcode-cas" \
+            -showBuildTimingSummary \
             build 2>&1 | tee "$RUNNER_TEMP/swytcho-xcodebuild.log"
+
+      - name: Report Xcode compilation cache size
+        if: always() && inputs.compilation_cache
+        shell: bash
+        run: |
+          if [[ -d "$RUNNER_TEMP/swytcho-xcode-cas" ]]; then
+            du -sh "$RUNNER_TEMP/swytcho-xcode-cas"
+          else
+            echo 'No compilation cache directory was produced.'
+          fi
 
       - name: Package iOS simulator app
         shell: bash
