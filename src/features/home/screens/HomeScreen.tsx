@@ -128,7 +128,13 @@ export default function HomeScreen() {
           HousePreviewSection / NativeHouseRenderer, not in HomeScreen. */}
       <Animated.FlatList
         ref={listRef}
-        style={styles.list}
+        style={[
+          styles.list,
+          Platform.OS === 'ios' && {
+            marginTop: insets.top,
+          },
+        ]}
+        contentInsetAdjustmentBehavior="never"
         data={HOME_ROWS}
         keyExtractor={item => item}
         renderItem={renderItem}
@@ -163,7 +169,12 @@ export default function HomeScreen() {
         showsVerticalScrollIndicator={false}
         contentContainerStyle={[
           styles.content,
-          {paddingTop: insets.top + 12},
+          {
+            paddingTop:
+              Platform.OS === 'ios'
+                ? 12
+                : insets.top + 12,
+          },
         ]}
         initialNumToRender={3}
         maxToRenderPerBatch={3}
