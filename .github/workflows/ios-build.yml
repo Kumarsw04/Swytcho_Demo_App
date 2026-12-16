@@ -226,6 +226,11 @@ jobs:
           target.add_system_framework("MetalKit")
           target.add_system_framework("QuartzCore")
 
+          # Keep source-level crash symbols for the app, not all Pods.
+          target.build_configurations.each do |config|
+            config.build_settings["DEBUG_INFORMATION_FORMAT"] = "dwarf-with-dsym"
+          end
+
           project.save
 
           puts "SWYTCHO Fabric native view registered"
@@ -300,7 +305,14 @@ jobs:
           lipo -archs "$APP/SwytchoMobile" | grep -qw arm64
 
           cd "$(dirname "$APP")"
-          ditto -c -k --keepParent SwytchoMobile.app "$RUNNER_TEMP/SwytchoMobile-Simulator.zip"
+          DSYM="SwytchoMobile.app.dSYM"
+          test -d "$DSYM"
+          dwarfdump --uuid SwytchoMobile.app/SwytchoMobile
+          dwarfdump --uuid "$DSYM"
+          STAGING="$(mktemp -d "$RUNNER_TEMP/swytcho-symbols.XXXXXX")"
+          ditto SwytchoMobile.app "$STAGING/SwytchoMobile.app"
+          ditto "$DSYM" "$STAGING/$DSYM"
+          ditto -c -k "$STAGING" "$RUNNER_TEMP/SwytchoMobile-Simulator.zip"
 
       - name: Upload iOS simulator app
         uses: actions/upload-artifact@v4

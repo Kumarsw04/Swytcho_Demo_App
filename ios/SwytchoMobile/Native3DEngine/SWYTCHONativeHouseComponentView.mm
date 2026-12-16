@@ -45,6 +45,116 @@ using namespace facebook::react;
 static constexpr int kSWYTCHODiagnosticStage = 3;
 static constexpr unsigned int kSWYTCHOWarmupFrames = 12;
 
+
+#if TARGET_OS_SIMULATOR
+// Diagnostic only: replace materials in an in-memory copy of a GLB with
+// opaque, texture-free unlit colors. Keep geometry, nodes, accessors and
+// binary chunks intact. Never rewrite the downloaded ModelPack.
+static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
+  if (source.length < 20 || source.length > UINT32_MAX) return nil;
+  const uint8_t *bytes = static_cast<const uint8_t *>(source.bytes);
+  auto read32 = [](const uint8_t *p) -> uint32_t {
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) |
+        (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+  };
+  if (read32(bytes) != 0x46546C67 || read32(bytes + 4) != 2 ||
+      read32(bytes + 8) != source.length ||
+      read32(bytes + 16) != 0x4E4F534A) return nil;
+  const NSUInteger jsonLength = read32(bytes + 12);
+  if (jsonLength % 4 || jsonLength > source.length - 20) return nil;
+  const NSUInteger tailOffset = 20 + jsonLength;
+  NSData *jsonData = [source subdataWithRange:NSMakeRange(20, jsonLength)];
+  NSError *error = nil;
+  id parsed = [NSJSONSerialization JSONObjectWithData:jsonData
+      options:NSJSONReadingMutableContainers error:&error];
+  if (![parsed isKindOfClass:[NSMutableDictionary class]]) return nil;
+  NSMutableDictionary *root = parsed;
+  NSArray *original = root[@"materials"] ?: @[];
+  if (![original isKindOfClass:[NSArray class]]) return nil;
+  NSMutableArray *materials = [NSMutableArray array];
+  for (id value in original) {
+    if (![value isKindOfClass:[NSDictionary class]]) return nil;
+    NSDictionary *material = value;
+    NSDictionary *pbr = material[@"pbrMetallicRoughness"];
+    NSArray *factor = [pbr isKindOfClass:[NSDictionary class]]
+        ? pbr[@"baseColorFactor"] : nil;
+    if (![factor isKindOfClass:[NSArray class]] || factor.count != 4)
+      factor = @[@0.8, @0.8, @0.8, @1.0];
+    [materials addObject:@{
+      @"pbrMetallicRoughness": @{@"baseColorFactor": factor},
+      @"extensions": @{@"KHR_materials_unlit": @{}},
+      @"alphaMode": @"OPAQUE",
+      @"doubleSided": material[@"doubleSided"] ?: @NO
+    }];
+  }
+  // Primitives without an explicit material normally get a lit default.
+  NSUInteger defaultIndex = materials.count;
+  BOOL usedDefault = NO;
+  NSArray *meshes = root[@"meshes"];
+  if (![meshes isKindOfClass:[NSArray class]]) return nil;
+  for (id mesh in meshes) {
+    if (![mesh isKindOfClass:[NSDictionary class]]) return nil;
+    NSArray *primitives = mesh[@"primitives"];
+    if (![primitives isKindOfClass:[NSArray class]]) return nil;
+    for (id value in primitives) {
+      if (![value isKindOfClass:[NSMutableDictionary class]]) return nil;
+      NSMutableDictionary *primitive = value;
+      if (!primitive[@"material"]) {
+        primitive[@"material"] = @(defaultIndex);
+        usedDefault = YES;
+      }
+    }
+  }
+  if (usedDefault) [materials addObject:@{
+    @"pbrMetallicRoughness": @{@"baseColorFactor": @[@0.8,@0.8,@0.8,@1.0]},
+    @"extensions": @{@"KHR_materials_unlit": @{}},
+    @"alphaMode": @"OPAQUE"
+  }];
+  root[@"materials"] = materials;
+  // Keep unrelated declared extensions (e.g. geometry compression).
+  for (NSString *key in @[@"extensionsUsed", @"extensionsRequired"]) {
+    NSArray *entries = root[key] ?: @[];
+    if (![entries isKindOfClass:[NSArray class]]) return nil;
+    NSMutableArray *filtered = [NSMutableArray array];
+    for (id entry in entries) {
+      if (![entry isKindOfClass:[NSString class]]) return nil;
+      if ([entry hasPrefix:@"KHR_materials_"] &&
+          ![entry isEqualToString:@"KHR_materials_unlit"]) continue;
+      [filtered addObject:entry];
+    }
+    if ([key isEqualToString:@"extensionsUsed"] &&
+        ![filtered containsObject:@"KHR_materials_unlit"])
+      [filtered addObject:@"KHR_materials_unlit"];
+    if (filtered.count) root[key] = filtered;
+    else [root removeObjectForKey:key];
+  }
+  NSData *encoded = [NSJSONSerialization dataWithJSONObject:root
+      options:0 error:&error];
+  if (!encoded) return nil;
+  const NSUInteger padded = (encoded.length + 3) & ~NSUInteger(3);
+  const NSUInteger tailLength = source.length - tailOffset;
+  if (uint64_t(20) + padded + tailLength > UINT32_MAX) return nil;
+  auto append32 = [](NSMutableData *out, uint32_t v) {
+    const uint8_t b[] = {uint8_t(v), uint8_t(v >> 8),
+        uint8_t(v >> 16), uint8_t(v >> 24)};
+    [out appendBytes:b length:4];
+  };
+  NSMutableData *out = [NSMutableData data];
+  append32(out, 0x46546C67);
+  append32(out, 2);
+  append32(out, static_cast<uint32_t>(20 + padded + tailLength));
+  append32(out, static_cast<uint32_t>(padded));
+  append32(out, 0x4E4F534A);
+  [out appendData:encoded];
+  const char padding[] = "   ";
+  [out appendBytes:padding length:padded - encoded.length];
+  [out appendBytes:bytes + tailOffset length:tailLength];
+  NSLog(@"SWYTCHO_DIAG: simulator unlit GLB materials=%lu",
+        (unsigned long)materials.count);
+  return out;
+}
+#endif
+
 // Narrow Objective-C interface to the Swift @objc bridge.
 // Avoid importing the app-wide generated -Swift.h here: it also exposes
 // SceneDelegate, whose React Native Swift superclass is not in this TU.
@@ -93,6 +203,7 @@ static constexpr unsigned int kSWYTCHOWarmupFrames = 12;
   int _diagnosticStage;
   unsigned int _submittedWarmupFrames;
   bool _modelEventPending;
+  bool _firstModelFrameSubmitted;
   double _modelCenterX;
   double _modelCenterY;
   double _modelCenterZ;
@@ -145,6 +256,7 @@ static constexpr unsigned int kSWYTCHOWarmupFrames = 12;
     }
     _submittedWarmupFrames = 0;
     _modelEventPending = false;
+    _firstModelFrameSubmitted = false;
     _modelCameraDistance = 0.0;
     NSLog(@"SWYTCHO_DIAG: stage=%d", _diagnosticStage);
 
@@ -380,6 +492,8 @@ static constexpr unsigned int kSWYTCHOWarmupFrames = 12;
       _currentAsset->releaseSourceData();
       _resourceLoader->evictResourceData();
 
+      NSLog(@"SWYTCHO_DIAG: adding model entities=%lu",
+            (unsigned long)_currentAsset->getEntityCount());
       _scene->addEntities(
           _currentAsset->getEntities(),
           _currentAsset->getEntityCount()
@@ -418,6 +532,10 @@ static constexpr unsigned int kSWYTCHOWarmupFrames = 12;
         [self loadSelectedModelPack];
       }
     }
+    if (_modelInScene && !_firstModelFrameSubmitted) {
+      _firstModelFrameSubmitted = true;
+      NSLog(@"SWYTCHO_DIAG: first model frame submitted (CPU)");
+    }
     if (_modelEventPending) {
       [self emitLoadedModelPack];
     }
@@ -450,6 +568,7 @@ static constexpr unsigned int kSWYTCHOWarmupFrames = 12;
 }
 
 - (void)unloadCurrentModel {
+  _firstModelFrameSubmitted = false;
   _modelEventPending = false;
   _modelCameraDistance = 0.0;
   if (!_currentAsset || !_assetLoader) {
@@ -496,6 +615,20 @@ static constexpr unsigned int kSWYTCHOWarmupFrames = 12;
     NSLog(@"SWYTCHO_FILAMENT: GLB read error %@", readError);
     return NO;
   }
+
+#if TARGET_OS_SIMULATOR
+  // Pass -SWYTCHOOriginalMaterials YES at launch to compare the original PBR
+  // materials in the same binary, if the simulator supports launch arguments.
+  if (![[NSUserDefaults standardUserDefaults] boolForKey:@"SWYTCHOOriginalMaterials"]) {
+    data = SWYTCHOSimulatorUnlitGLB(data);
+    if (!data) {
+      NSLog(@"SWYTCHO_DIAG: unable to construct simulator unlit GLB");
+      return NO;
+    }
+  } else {
+    NSLog(@"SWYTCHO_DIAG: simulator original materials selected");
+  }
+#endif
 
   _currentAsset = _assetLoader->createAsset(
       static_cast<const uint8_t *>(data.bytes),
