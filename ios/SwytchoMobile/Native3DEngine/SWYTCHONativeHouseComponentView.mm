@@ -1,5 +1,4 @@
 #import "SWYTCHONativeHouseComponentView.h"
-#import "SwytchoMobile-Swift.h"
 
 #import <MetalKit/MetalKit.h>
 
@@ -36,6 +35,15 @@
 #include <cmath>
 
 using namespace facebook::react;
+
+// Narrow Objective-C interface to the Swift @objc bridge.
+// Avoid importing the app-wide generated -Swift.h here: it also exposes
+// SceneDelegate, whose React Native Swift superclass is not in this TU.
+@interface SWYTCHOModelPackBridge : NSObject
++ (void)loadModelPackWithPath:(NSString *)path
+                   completion:(void (^)(NSDictionary * _Nullable info,
+                                        NSError * _Nullable error))completion;
+@end
 
 @interface SWYTCHONativeHouseComponentView ()
     <RCTSWYTCHONativeHouseViewProtocol, MTKViewDelegate>
@@ -448,13 +456,13 @@ using namespace facebook::react;
 
   _statusLabel.text = @"Downloading SWYTCHO ModelPack...";
 
-  __weak typeof(self) weakSelf = self;
+  __weak SWYTCHONativeHouseComponentView *weakSelf = self;
 
   [SWYTCHOModelPackBridge
       loadModelPackWithPath:modelURL
       completion:^(NSDictionary *info, NSError *error) {
 
-        __strong typeof(weakSelf) strongSelf = weakSelf;
+        __strong SWYTCHONativeHouseComponentView *strongSelf = weakSelf;
 
         if (!strongSelf ||
             requestVersion != strongSelf->_modelRequestVersion) {
