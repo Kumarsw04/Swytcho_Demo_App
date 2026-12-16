@@ -43,6 +43,14 @@ jobs:
         with:
           node-version: '22.13.1'
 
+      - name: Cache npm downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: swytcho-npm-v1-${{ runner.os }}-${{ runner.arch }}-node22-${{ hashFiles('package-lock.json', 'package.json') }}
+          restore-keys: |
+            swytcho-npm-v1-${{ runner.os }}-${{ runner.arch }}-node22-
+
       - name: Exclude unavailable Filament patch on iOS CI
         shell: bash
         run: |
@@ -60,10 +68,10 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -f package-lock.json ]]; then
-            npm ci --no-audit --no-fund
+            npm ci --prefer-offline --no-audit --no-fund
           else
             echo 'package-lock.json is missing; using npm install for this first build.'
-            npm install --no-audit --no-fund
+            npm install --prefer-offline --no-audit --no-fund
           fi
 
       - name: Exclude legacy Worklets Core from iOS CI
@@ -82,6 +90,14 @@ jobs:
           EOF
 
           node -e "const c = require('./react-native.config.js'); if (c.dependencies['react-native-worklets-core'].platforms.ios !== null) process.exit(1); console.log('Worklets Core iOS exclusion configured')"
+
+      - name: Cache CocoaPods downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/CocoaPods
+          key: swytcho-pods-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ios/Podfile', 'ios/Podfile.lock', 'package-lock.json', 'package.json') }}
+          restore-keys: |
+            swytcho-pods-v1-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Install CocoaPods dependencies
         shell: bash
@@ -176,7 +192,7 @@ jobs:
             -configuration Release \
             -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath "$RUNNER_TEMP/swytcho-ios-derived" \
-            -jobs 2 \
+            -jobs 3 \
             ARCHS=arm64 \
             ONLY_ACTIVE_ARCH=NO \
             CODE_SIGNING_ALLOWED=NO \
@@ -209,6 +225,7 @@ jobs:
           path: ${{ runner.temp }}/SwytchoMobile-Simulator.zip
           if-no-files-found: error
           retention-days: 7
+          compression-level: 0
 
       - name: Upload diagnostic build log on failure
         if: failure()
