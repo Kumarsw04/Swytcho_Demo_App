@@ -1,9 +1,11 @@
 #import "SWYTCHONativeHouseComponentView.h"
 
 #import <MetalKit/MetalKit.h>
+#import <TargetConditionals.h>
 
 #import <react/renderer/components/SwytchoNativeHouseSpec/ComponentDescriptors.h>
 #import <react/renderer/components/SwytchoNativeHouseSpec/Props.h>
+#import <react/renderer/components/SwytchoNativeHouseSpec/EventEmitters.h>
 #import <react/renderer/components/SwytchoNativeHouseSpec/RCTComponentViewHelpers.h>
 
 #include <filament/Engine.h>
@@ -38,8 +40,10 @@ using namespace facebook::react;
 
 // Temporary iOS diagnostic gate. 0 = React Native only, 1 = Filament
 // initialization without frames, 2 = empty scene, 3 = ModelPack rendering.
-// Change only this constant between builds if launch arguments are unavailable.
-static constexpr int kSWYTCHODiagnosticStage = 2;
+// Default to full ModelPack rendering. A launch argument can select a lower
+// stage without recompiling (when the simulator provider supports arguments).
+static constexpr int kSWYTCHODiagnosticStage = 3;
+static constexpr unsigned int kSWYTCHOWarmupFrames = 12;
 
 // Narrow Objective-C interface to the Swift @objc bridge.
 // Avoid importing the app-wide generated -Swift.h here: it also exposes
@@ -53,6 +57,9 @@ static constexpr int kSWYTCHODiagnosticStage = 2;
 @interface SWYTCHONativeHouseComponentView ()
     <RCTSWYTCHONativeHouseViewProtocol, MTKViewDelegate>
 - (void)updateRenderingState;
+- (void)loadSelectedModelPack;
+- (void)emitLoadedModelPack;
+- (void)applyModelCamera;
 @end
 
 @implementation SWYTCHONativeHouseComponentView {
@@ -83,6 +90,13 @@ static constexpr int kSWYTCHODiagnosticStage = 2;
   bool _modelInScene;
   bool _firstFrameAttemptLogged;
   bool _firstFrameSubmitted;
+  int _diagnosticStage;
+  unsigned int _submittedWarmupFrames;
+  bool _modelEventPending;
+  double _modelCenterX;
+  double _modelCenterY;
+  double _modelCenterZ;
+  double _modelCameraDistance;
 
 
   std::string _modelPath;
@@ -120,12 +134,24 @@ static constexpr int kSWYTCHODiagnosticStage = 2;
     _firstFrameAttemptLogged = false;
     _firstFrameSubmitted = false;
 
-    NSLog(@"SWYTCHO_DIAG: stage=%d", kSWYTCHODiagnosticStage);
+    _diagnosticStage = kSWYTCHODiagnosticStage;
+    NSNumber *stageOverride = [[NSUserDefaults standardUserDefaults]
+        objectForKey:@"SWYTCHODiagnosticStage"];
+    if ([stageOverride respondsToSelector:@selector(integerValue)]) {
+      const NSInteger stage = [stageOverride integerValue];
+      if (stage >= 0 && stage <= 3) {
+        _diagnosticStage = static_cast<int>(stage);
+      }
+    }
+    _submittedWarmupFrames = 0;
+    _modelEventPending = false;
+    _modelCameraDistance = 0.0;
+    NSLog(@"SWYTCHO_DIAG: stage=%d", _diagnosticStage);
 
     self.backgroundColor =
         [UIColor colorWithRed:0.04 green:0.07 blue:0.10 alpha:1.0];
 
-    id<MTLDevice> device = kSWYTCHODiagnosticStage >= 1
+    id<MTLDevice> device = _diagnosticStage >= 1
         ? MTLCreateSystemDefaultDevice() : nil;
 
     if (device) {
@@ -140,6 +166,13 @@ static constexpr int kSWYTCHODiagnosticStage = 2;
       _metalView.depthStencilPixelFormat = MTLPixelFormatDepth32Float;
       _metalView.framebufferOnly = YES;
       _metalView.preferredFramesPerSecond = 30;
+#if TARGET_OS_SIMULATOR
+      // Only Filament owns rendering. Avoid allocating MTKView's own depth
+      // attachment and keep the simulator drawable at one pixel per point.
+      _metalView.depthStencilPixelFormat = MTLPixelFormatInvalid;
+      _metalView.autoResizeDrawable = NO;
+      _metalView.preferredFramesPerSecond = 15;
+#endif
       _metalView.paused = YES;
       _metalView.enableSetNeedsDisplay = NO;
 
@@ -165,6 +198,12 @@ static constexpr int kSWYTCHODiagnosticStage = 2;
 
           _filamentView->setScene(_scene);
           _filamentView->setCamera(_camera);
+#if TARGET_OS_SIMULATOR
+          _filamentView->setPostProcessingEnabled(false);
+          _filamentView->setShadowingEnabled(false);
+          _filamentView->setAntiAliasing(filament::View::AntiAliasing::NONE);
+          NSLog(@"SWYTCHO_DIAG: simulator compatibility enabled (15 FPS, 1x drawable, no post-processing/shadows/AA)");
+#endif
 
           // Create a reusable glTF material provider.
           _materialProvider = filament::gltfio::createUbershaderProvider(
@@ -239,13 +278,13 @@ static constexpr int kSWYTCHODiagnosticStage = 2;
         ? @"SWYTCHO Filament initialized\nChoose a building to load"
         : @"SWYTCHO: Metal renderer unavailable";
 
-    if (kSWYTCHODiagnosticStage == 0) {
+    if (_diagnosticStage == 0) {
       _statusLabel.text = @"SWYTCHO diagnostic: native Metal disabled";
     } else if (_engine && _renderer && _filamentView && _scene &&
                _camera && _swapChain) {
-      if (kSWYTCHODiagnosticStage == 1) {
+      if (_diagnosticStage == 1) {
         _statusLabel.text = @"SWYTCHO diagnostic: initialized, frames disabled";
-      } else if (kSWYTCHODiagnosticStage == 2) {
+      } else if (_diagnosticStage == 2) {
         _statusLabel.text = @"SWYTCHO diagnostic: empty scene";
       }
     }
@@ -260,6 +299,15 @@ static constexpr int kSWYTCHODiagnosticStage = 2;
   [super layoutSubviews];
 
   _metalView.frame = self.bounds;
+#if TARGET_OS_SIMULATOR
+  if (_metalView && self.bounds.size.width >= 1 && self.bounds.size.height >= 1) {
+    const CGSize size = CGSizeMake(std::ceil(self.bounds.size.width),
+                                  std::ceil(self.bounds.size.height));
+    if (!CGSizeEqualToSize(_metalView.drawableSize, size)) {
+      _metalView.drawableSize = size;
+    }
+  }
+#endif
   _statusLabel.frame = CGRectInset(self.bounds, 16, 16);
 
   [self updateRenderingState];
@@ -276,7 +324,7 @@ static constexpr int kSWYTCHODiagnosticStage = 2;
   }
 
   const CGSize size = _metalView.drawableSize;
-  const bool ready = kSWYTCHODiagnosticStage >= 2 && self.window != nil &&
+  const bool ready = _diagnosticStage >= 2 && self.window != nil &&
       _engine && _swapChain && _renderer && _filamentView && _scene && _camera &&
       size.width >= 1 && size.height >= 1;
 
@@ -315,7 +363,7 @@ static constexpr int kSWYTCHODiagnosticStage = 2;
 }
 
 - (void)drawInMTKView:(MTKView *)view {
-  if (kSWYTCHODiagnosticStage < 2 || !self.window ||
+  if (_diagnosticStage < 2 || !self.window ||
       !_engine || !_renderer || !_swapChain || !_filamentView || !_scene ||
       !_camera || view.drawableSize.width < 1 || view.drawableSize.height < 1 ||
       UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
@@ -338,6 +386,7 @@ static constexpr int kSWYTCHODiagnosticStage = 2;
       );
 
       _modelInScene = true;
+      _modelEventPending = true;
       _statusLabel.hidden = YES;
 
       NSLog(@"SWYTCHO_FILAMENT: Building added to scene");
@@ -360,10 +409,49 @@ static constexpr int kSWYTCHODiagnosticStage = 2;
       _firstFrameSubmitted = true;
       NSLog(@"SWYTCHO_DIAG: first frame submitted");
     }
+    // This counts accepted CPU submissions, not verified GPU completions.
+    // Delay geometry loading to keep startup failure diagnostics meaningful.
+    if (_submittedWarmupFrames < kSWYTCHOWarmupFrames &&
+        ++_submittedWarmupFrames == kSWYTCHOWarmupFrames) {
+      NSLog(@"SWYTCHO_DIAG: warmup submitted=%u", _submittedWarmupFrames);
+      if (_diagnosticStage >= 3 && !_modelPath.empty()) {
+        [self loadSelectedModelPack];
+      }
+    }
+    if (_modelEventPending) {
+      [self emitLoadedModelPack];
+    }
   }
 }
 
+- (void)emitLoadedModelPack {
+  if (!_modelInScene || !_eventEmitter || !_loadedModelPackInfo) return;
+  _modelEventPending = false;
+  NSString *modelId = _loadedModelPackInfo[@"modelId"];
+  if (![modelId isKindOfClass:[NSString class]] || modelId.length == 0) return;
+  NSString *path = _loadedModelPackInfo[@"electricalNetworkPath"];
+  NSString *network = @"";
+  if ([path isKindOfClass:[NSString class]] && path.length > 0) {
+    NSError *error = nil;
+    network = [NSString stringWithContentsOfFile:path
+                                       encoding:NSUTF8StringEncoding error:&error];
+    if (!network) {
+      NSLog(@"SWYTCHO_MODELPACK: electrical network read failed %@", error);
+      network = @"";
+    }
+  }
+  const auto emitter = std::static_pointer_cast<const SWYTCHONativeHouseEventEmitter>(_eventEmitter);
+  SWYTCHONativeHouseEventEmitter::OnModelPackLoaded event{};
+  event.modelId = modelId.UTF8String ?: "";
+  event.electricalNetworkJson = network.UTF8String ?: "";
+  emitter->onModelPackLoaded(event);
+  NSLog(@"SWYTCHO_ENGINE: ModelPack event emitted %@ networkChars=%lu",
+        modelId, (unsigned long)network.length);
+}
+
 - (void)unloadCurrentModel {
+  _modelEventPending = false;
+  _modelCameraDistance = 0.0;
   if (!_currentAsset || !_assetLoader) {
     return;
   }
@@ -467,13 +555,11 @@ static constexpr int kSWYTCHODiagnosticStage = 2;
   _cameraNear = std::max(0.01, distance / 2000.0);
   _cameraFar = std::max(500.0, distance + static_cast<double>(radius) * 4.0);
 
-  _camera->lookAt(
-      {static_cast<double>(center.x), static_cast<double>(center.y),
-       static_cast<double>(center.z) + distance},
-      {static_cast<double>(center.x), static_cast<double>(center.y),
-       static_cast<double>(center.z)},
-      {0.0, 1.0, 0.0}
-  );
+  _modelCenterX = center.x;
+  _modelCenterY = center.y;
+  _modelCenterZ = center.z;
+  _modelCameraDistance = distance;
+  [self applyModelCamera];
   [self mtkView:_metalView drawableSizeWillChange:_metalView.drawableSize];
 
   _statusLabel.hidden = NO;
@@ -484,6 +570,17 @@ static constexpr int kSWYTCHODiagnosticStage = 2;
   return YES;
 }
 
+
+- (void)applyModelCamera {
+  if (!_camera || _modelCameraDistance <= 0.0) return;
+  const double x = _modelCenterX, y = _modelCenterY, z = _modelCenterZ;
+  const double distance = _modelCameraDistance;
+  if (_cameraMode == "top") {
+    _camera->lookAt({x, y + distance, z}, {x, y, z}, {0.0, 0.0, -1.0});
+  } else {
+    _camera->lookAt({x, y, z + distance}, {x, y, z}, {0.0, 1.0, 0.0});
+  }
+}
 
 - (void)loadSelectedModelPack {
 
@@ -569,20 +666,31 @@ static constexpr int kSWYTCHODiagnosticStage = 2;
 
   const std::string previousModelPath = _modelPath;
   _modelPath = newProps.modelPath;
+  const bool cameraChanged = _cameraMode != newProps.cameraMode;
   _cameraMode = newProps.cameraMode;
-  _flowStateJson = newProps.flowStateJson;
+  if (_flowStateJson != newProps.flowStateJson) {
+    _flowStateJson = newProps.flowStateJson;
+    NSLog(@"SWYTCHO_ENGINE: flow state received bytes=%lu (native cable rendering not connected)",
+          (unsigned long)_flowStateJson.size());
+  }
   _selectedFloor = newProps.selectedFloor;
 
   if (_modelPath != previousModelPath) {
-    if (kSWYTCHODiagnosticStage >= 3) {
-      NSLog(@"SWYTCHO_DIAG: ModelPack request started");
-      [self loadSelectedModelPack];
+    if (_diagnosticStage >= 3) {
+      if (_submittedWarmupFrames >= kSWYTCHOWarmupFrames) {
+        NSLog(@"SWYTCHO_DIAG: ModelPack request started");
+        [self loadSelectedModelPack];
+      } else {
+        _statusLabel.text = @"Starting 3D engine...";
+        NSLog(@"SWYTCHO_DIAG: ModelPack deferred until warmup");
+      }
     } else {
       NSLog(@"SWYTCHO_DIAG: ModelPack request suppressed for stage %d",
-            kSWYTCHODiagnosticStage);
+            _diagnosticStage);
     }
   }
 
+  if (cameraChanged) [self applyModelCamera];
   [super updateProps:props oldProps:oldProps];
 }
 
