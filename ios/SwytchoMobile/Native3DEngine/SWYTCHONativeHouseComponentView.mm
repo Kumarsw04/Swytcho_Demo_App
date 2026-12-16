@@ -36,6 +36,11 @@
 
 using namespace facebook::react;
 
+// Temporary iOS diagnostic gate. 0 = React Native only, 1 = Filament
+// initialization without frames, 2 = empty scene, 3 = ModelPack rendering.
+// Change only this constant between builds if launch arguments are unavailable.
+static constexpr int kSWYTCHODiagnosticStage = 1;
+
 // Narrow Objective-C interface to the Swift @objc bridge.
 // Avoid importing the app-wide generated -Swift.h here: it also exposes
 // SceneDelegate, whose React Native Swift superclass is not in this TU.
@@ -47,6 +52,7 @@ using namespace facebook::react;
 
 @interface SWYTCHONativeHouseComponentView ()
     <RCTSWYTCHONativeHouseViewProtocol, MTKViewDelegate>
+- (void)updateRenderingState;
 @end
 
 @implementation SWYTCHONativeHouseComponentView {
@@ -75,6 +81,8 @@ using namespace facebook::react;
   bool _hasSun;
   bool _modelLoading;
   bool _modelInScene;
+  bool _firstFrameAttemptLogged;
+  bool _firstFrameSubmitted;
 
 
   std::string _modelPath;
@@ -109,11 +117,16 @@ using namespace facebook::react;
     _hasSun = false;
     _modelLoading = false;
     _modelInScene = false;
+    _firstFrameAttemptLogged = false;
+    _firstFrameSubmitted = false;
+
+    NSLog(@"SWYTCHO_DIAG: stage=%d", kSWYTCHODiagnosticStage);
 
     self.backgroundColor =
         [UIColor colorWithRed:0.04 green:0.07 blue:0.10 alpha:1.0];
 
-    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    id<MTLDevice> device = kSWYTCHODiagnosticStage >= 1
+        ? MTLCreateSystemDefaultDevice() : nil;
 
     if (device) {
       _metalView = [[MTKView alloc] initWithFrame:self.bounds
@@ -226,6 +239,17 @@ using namespace facebook::react;
         ? @"SWYTCHO Filament initialized\nChoose a building to load"
         : @"SWYTCHO: Metal renderer unavailable";
 
+    if (kSWYTCHODiagnosticStage == 0) {
+      _statusLabel.text = @"SWYTCHO diagnostic: native Metal disabled";
+    } else if (_engine && _renderer && _filamentView && _scene &&
+               _camera && _swapChain) {
+      if (kSWYTCHODiagnosticStage == 1) {
+        _statusLabel.text = @"SWYTCHO diagnostic: initialized, frames disabled";
+      } else if (kSWYTCHODiagnosticStage == 2) {
+        _statusLabel.text = @"SWYTCHO diagnostic: empty scene";
+      }
+    }
+
     [self addSubview:_statusLabel];
   }
 
@@ -238,19 +262,33 @@ using namespace facebook::react;
   _metalView.frame = self.bounds;
   _statusLabel.frame = CGRectInset(self.bounds, 16, 16);
 
-  if (_metalView) {
-    [self mtkView:_metalView
-        drawableSizeWillChange:_metalView.drawableSize];
-  }
+  [self updateRenderingState];
 }
 
 - (void)didMoveToWindow {
   [super didMoveToWindow];
+  [self updateRenderingState];
+}
 
-  // Avoid rendering when the React Native view is detached.
-  if (_metalView) {
-    _metalView.paused = (self.window == nil || _engine == nullptr);
+- (void)updateRenderingState {
+  if (!_metalView) {
+    return;
   }
+
+  const CGSize size = _metalView.drawableSize;
+  const bool ready = kSWYTCHODiagnosticStage >= 2 && self.window != nil &&
+      _engine && _swapChain && _renderer && _filamentView && _scene && _camera &&
+      size.width >= 1 && size.height >= 1;
+
+  if (ready) {
+    [self mtkView:_metalView drawableSizeWillChange:size];
+  }
+
+  if (_metalView.paused != !ready) {
+    NSLog(@"SWYTCHO_DIAG: frame loop %@ drawable=%.0fx%.0f",
+          ready ? @"enabled" : @"paused", size.width, size.height);
+  }
+  _metalView.paused = !ready;
 }
 
 - (void)mtkView:(MTKView *)view
@@ -277,10 +315,12 @@ using namespace facebook::react;
 }
 
 - (void)drawInMTKView:(MTKView *)view {
-  if (!_renderer || !_swapChain || !_filamentView) {
+  if (kSWYTCHODiagnosticStage < 2 || !self.window ||
+      !_engine || !_renderer || !_swapChain || !_filamentView || !_scene ||
+      !_camera || view.drawableSize.width < 1 || view.drawableSize.height < 1 ||
+      UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
     return;
   }
-
 
   if (_modelLoading && _currentAsset && _resourceLoader) {
     _resourceLoader->asyncUpdateLoad();
@@ -305,9 +345,21 @@ using namespace facebook::react;
   }
 
 
+  if (!_firstFrameAttemptLogged) {
+    _firstFrameAttemptLogged = true;
+    NSLog(@"SWYTCHO_DIAG: first beginFrame drawable=%.0fx%.0f",
+          view.drawableSize.width, view.drawableSize.height);
+  }
+
   if (_renderer->beginFrame(_swapChain)) {
+    if (!_firstFrameSubmitted) NSLog(@"SWYTCHO_DIAG: first beginFrame accepted");
     _renderer->render(_filamentView);
+    if (!_firstFrameSubmitted) NSLog(@"SWYTCHO_DIAG: first render returned");
     _renderer->endFrame();
+    if (!_firstFrameSubmitted) {
+      _firstFrameSubmitted = true;
+      NSLog(@"SWYTCHO_DIAG: first frame submitted");
+    }
   }
 }
 
@@ -522,7 +574,13 @@ using namespace facebook::react;
   _selectedFloor = newProps.selectedFloor;
 
   if (_modelPath != previousModelPath) {
-    [self loadSelectedModelPack];
+    if (kSWYTCHODiagnosticStage >= 3) {
+      NSLog(@"SWYTCHO_DIAG: ModelPack request started");
+      [self loadSelectedModelPack];
+    } else {
+      NSLog(@"SWYTCHO_DIAG: ModelPack request suppressed for stage %d",
+            kSWYTCHODiagnosticStage);
+    }
   }
 
   [super updateProps:props oldProps:oldProps];
