@@ -22,6 +22,7 @@
 
 #include <utils/Entity.h>
 #include <utils/EntityManager.h>
+#include <utils/NameComponentManager.h>
 
 #include <memory>
 #include <string>
@@ -193,7 +194,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
 #endif
 
 @interface SWYTCHONativeHouseComponentView ()
-    <RCTSWYTCHONativeHouseViewProtocol, MTKViewDelegate>
+    <RCTSWYTCHONativeHouseViewProtocol, MTKViewDelegate, UIGestureRecognizerDelegate>
 - (void)updateRenderingState;
 - (UIView *)renderSurface;
 - (CGSize)renderDrawableSize;
@@ -202,6 +203,12 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
 - (void)loadSelectedModelPack;
 - (void)emitLoadedModelPack;
 - (void)applyModelCamera;
+- (void)resetModelOrbit;
+- (void)installModelGestures:(UIView *)surface;
+- (void)handleModelPan:(UIPanGestureRecognizer *)gesture;
+- (void)handleModelPinch:(UIPinchGestureRecognizer *)gesture;
+- (void)handleModelTap:(UITapGestureRecognizer *)gesture;
+- (void)handlePickedEntity:(utils::Entity)entity requestVersion:(uint64_t)version;
 @end
 
 @implementation SWYTCHONativeHouseComponentView {
@@ -212,6 +219,13 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   BOOL _useOpenGL;
 #endif
   UILabel *_statusLabel;
+  UIPanGestureRecognizer *_orbitGesture;
+  UIPinchGestureRecognizer *_zoomGesture;
+  UITapGestureRecognizer *_pickGesture;
+  std::unique_ptr<utils::NameComponentManager> _nodeNames;
+  double _orbitYaw;
+  double _orbitPitch;
+  double _zoomFactor;
 
   filament::Engine *_engine;
   filament::SwapChain *_swapChain;
@@ -379,9 +393,12 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
           );
 
           if (_materialProvider) {
+            _nodeNames = std::make_unique<utils::NameComponentManager>(
+                utils::EntityManager::get());
             _assetLoader = filament::gltfio::AssetLoader::create({
                 _engine,
-                _materialProvider
+                _materialProvider,
+                _nodeNames.get()
             });
 
             _resourceLoader = new filament::gltfio::ResourceLoader({
@@ -472,7 +489,10 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
       }
     }
 
+    _statusLabel.userInteractionEnabled = NO;
     [self addSubview:_statusLabel];
+    [self resetModelOrbit];
+    [self installModelGestures:[self renderSurface]];
   }
 
   return self;
@@ -796,6 +816,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   _modelCenterY = center.y;
   _modelCenterZ = center.z;
   _modelCameraDistance = distance;
+  [self resetModelOrbit];
   [self applyModelCamera];
   [self updateViewportForSize:[self renderDrawableSize]];
 
@@ -808,14 +829,150 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
 }
 
 
+- (void)resetModelOrbit {
+  _orbitYaw = 0.0;
+  _orbitPitch = _cameraMode == "top" ? 1.5707963267948966 : 0.0;
+  _zoomFactor = 1.0;
+}
+
 - (void)applyModelCamera {
   if (!_camera || _modelCameraDistance <= 0.0) return;
   const double x = _modelCenterX, y = _modelCenterY, z = _modelCenterZ;
-  const double distance = _modelCameraDistance;
-  if (_cameraMode == "top") {
-    _camera->lookAt({x, y + distance, z}, {x, y, z}, {0.0, 0.0, -1.0});
-  } else {
-    _camera->lookAt({x, y, z + distance}, {x, y, z}, {0.0, 1.0, 0.0});
+  const double distance = _modelCameraDistance * _zoomFactor;
+  const double cp = std::cos(_orbitPitch), sp = std::sin(_orbitPitch);
+  const double cy = std::cos(_orbitYaw), sy = std::sin(_orbitYaw);
+  // Analytic up vector remains valid even for an exact overhead camera.
+  _camera->lookAt({x + distance * cp * sy, y + distance * sp,
+                   z + distance * cp * cy}, {x, y, z},
+                  {-sp * sy, cp, -sp * cy});
+}
+
+- (void)installModelGestures:(UIView *)surface {
+  if (!surface) return;
+  surface.userInteractionEnabled = YES;
+  surface.multipleTouchEnabled = YES;
+  _orbitGesture = [[UIPanGestureRecognizer alloc] initWithTarget:self
+      action:@selector(handleModelPan:)];
+  _orbitGesture.minimumNumberOfTouches = 1;
+  _orbitGesture.maximumNumberOfTouches = 1;
+  _zoomGesture = [[UIPinchGestureRecognizer alloc] initWithTarget:self
+      action:@selector(handleModelPinch:)];
+  _pickGesture = [[UITapGestureRecognizer alloc] initWithTarget:self
+      action:@selector(handleModelTap:)];
+  _orbitGesture.delegate = self;
+  _zoomGesture.delegate = self;
+  _pickGesture.delegate = self;
+  [_pickGesture requireGestureRecognizerToFail:_orbitGesture];
+  [_pickGesture requireGestureRecognizerToFail:_zoomGesture];
+  [surface addGestureRecognizer:_orbitGesture];
+  [surface addGestureRecognizer:_zoomGesture];
+  [surface addGestureRecognizer:_pickGesture];
+  NSLog(@"SWYTCHO_INTERACTION: orbit, pinch and tap installed");
+}
+
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gesture {
+  if (gesture == _orbitGesture || gesture == _zoomGesture || gesture == _pickGesture) {
+    return _modelInScene && _currentAsset && _camera && self.window != nil;
+  }
+  return YES;
+}
+
+// Give the native viewer priority over an enclosing scroll view only when
+// its own recognizer succeeds. Swipes outside the viewer still scroll.
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture
+    shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)other {
+  if (gesture != _orbitGesture && gesture != _zoomGesture) return NO;
+  UIView *ancestor = [self renderSurface].superview;
+  while (ancestor) {
+    if ([ancestor isKindOfClass:[UIScrollView class]] &&
+        other == ((UIScrollView *)ancestor).panGestureRecognizer) return YES;
+    ancestor = ancestor.superview;
+  }
+  return NO;
+}
+
+- (void)handleModelPan:(UIPanGestureRecognizer *)gesture {
+  if (!_modelInScene || !_camera || ![NSThread isMainThread]) return;
+  if (gesture.state == UIGestureRecognizerStateBegan) {
+    NSLog(@"SWYTCHO_INTERACTION: orbit began");
+  }
+  if (gesture.state == UIGestureRecognizerStateBegan ||
+      gesture.state == UIGestureRecognizerStateChanged) {
+    const CGPoint delta = [gesture translationInView:gesture.view];
+    [gesture setTranslation:CGPointZero inView:gesture.view];
+    _orbitYaw = std::remainder(_orbitYaw - delta.x * 0.008, 6.283185307179586);
+    if (delta.y != 0.0) {
+      _orbitPitch = std::max(-1.55, std::min(1.55, _orbitPitch + delta.y * 0.008));
+    }
+    [self applyModelCamera];
+  }
+}
+
+- (void)handleModelPinch:(UIPinchGestureRecognizer *)gesture {
+  if (!_modelInScene || !_camera || ![NSThread isMainThread]) return;
+  if (gesture.state == UIGestureRecognizerStateBegan) {
+    NSLog(@"SWYTCHO_INTERACTION: pinch began");
+  }
+  if ((gesture.state == UIGestureRecognizerStateBegan ||
+       gesture.state == UIGestureRecognizerStateChanged) &&
+      std::isfinite(gesture.scale) && gesture.scale > 0.0) {
+    _zoomFactor = std::max(0.35, std::min(3.0, _zoomFactor / gesture.scale));
+    gesture.scale = 1.0;
+    [self applyModelCamera];
+  }
+}
+
+- (void)handleModelTap:(UITapGestureRecognizer *)gesture {
+  if (gesture.state != UIGestureRecognizerStateRecognized || !_modelInScene ||
+      !_filamentView || !_currentAsset || ![NSThread isMainThread]) return;
+  if ([[NSUserDefaults standardUserDefaults] boolForKey:@"SWYTCHODisablePicking"]) return;
+  UIView *surface = [self renderSurface];
+  const CGSize points = surface.bounds.size;
+  const CGSize pixels = [self renderDrawableSize];
+  if (points.width < 1 || points.height < 1 || pixels.width < 1 || pixels.height < 1) return;
+  const CGPoint p = [gesture locationInView:surface];
+  if (!CGRectContainsPoint(surface.bounds, p)) return;
+  const uint32_t x = static_cast<uint32_t>(std::min<double>(pixels.width - 1,
+      std::max<double>(0, std::floor(p.x * pixels.width / points.width))));
+  const uint32_t y = static_cast<uint32_t>(std::min<double>(pixels.height - 1,
+      std::max<double>(0, pixels.height - 1 - std::floor(p.y * pixels.height / points.height))));
+  const uint64_t version = _modelRequestVersion;
+  __weak SWYTCHONativeHouseComponentView *weakSelf = self;
+  NSLog(@"SWYTCHO_INTERACTION: pick requested x=%u y=%u", x, y);
+  _filamentView->pick(x, y, [weakSelf, version](const filament::View::PickingQueryResult &result) {
+    const utils::Entity entity = result.renderable;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      SWYTCHONativeHouseComponentView *strongSelf = weakSelf;
+      if (strongSelf) [strongSelf handlePickedEntity:entity requestVersion:version];
+    });
+  });
+}
+
+- (void)handlePickedEntity:(utils::Entity)entity requestVersion:(uint64_t)version {
+  if (version != _modelRequestVersion || !_currentAsset || !_modelInScene ||
+      !self.window) return;
+  if (entity.isNull()) {
+    NSLog(@"SWYTCHO_INTERACTION: pick missed");
+    return;
+  }
+  const auto *entities = _currentAsset->getRenderableEntities();
+  const size_t count = _currentAsset->getRenderableEntityCount();
+  if (!entities || std::find(entities, entities + count, entity) == entities + count) return;
+  const char *name = _currentAsset->getName(entity);
+  if (!name || !*name) {
+    NSLog(@"SWYTCHO_INTERACTION: picked unnamed entity");
+    return;
+  }
+  NSLog(@"SWYTCHO_INTERACTION: picked node=%s", name);
+  // Raw node identification only. Do not invent asset keys or floor mappings.
+  if (_eventEmitter) {
+    const auto emitter = std::static_pointer_cast<const SWYTCHONativeHouseEventEmitter>(_eventEmitter);
+    SWYTCHONativeHouseEventEmitter::OnObjectSelected event{};
+    event.assetKey = "";
+    event.nodeName = name;
+    event.category = "unmapped";
+    event.floor = -1;
+    emitter->onObjectSelected(event);
   }
 }
 
@@ -927,7 +1084,11 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
     }
   }
 
-  if (cameraChanged) [self applyModelCamera];
+  if (cameraChanged) {
+    [self resetModelOrbit];
+    [self applyModelCamera];
+    NSLog(@"SWYTCHO_INTERACTION: camera mode=%s", _cameraMode.c_str());
+  }
   [super updateProps:props oldProps:oldProps];
 }
 
@@ -955,6 +1116,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   if (_assetLoader) {
     filament::gltfio::AssetLoader::destroy(&_assetLoader);
   }
+  _nodeNames.reset();
 
   if (_materialProvider) {
     _materialProvider->destroyMaterials();
