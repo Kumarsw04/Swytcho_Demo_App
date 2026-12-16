@@ -39,7 +39,7 @@ using namespace facebook::react;
 // Temporary iOS diagnostic gate. 0 = React Native only, 1 = Filament
 // initialization without frames, 2 = empty scene, 3 = ModelPack rendering.
 // Change only this constant between builds if launch arguments are unavailable.
-static constexpr int kSWYTCHODiagnosticStage = 1;
+static constexpr int kSWYTCHODiagnosticStage = 2;
 
 // Narrow Objective-C interface to the Swift @objc bridge.
 // Avoid importing the app-wide generated -Swift.h here: it also exposes
