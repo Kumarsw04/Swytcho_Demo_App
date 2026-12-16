@@ -231,7 +231,7 @@ enum SWYTCHOModelPackLoader {
             geometryURL: geometry,
             nodesURL: nodes,
             configurationURL: configuration,
-            electricalNetworkURL: electricalURL``
+            electricalNetworkURL: electricalURL
         )
     }
 
