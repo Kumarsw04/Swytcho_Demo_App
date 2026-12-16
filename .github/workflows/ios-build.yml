@@ -9,6 +9,18 @@ on:
         description: 'Reuse Xcode 26 compilation cache (experimental)'
         type: boolean
         default: true
+      xcode_jobs:
+        description: 'Parallel Xcode jobs (use 3 if 4 causes memory pressure)'
+        type: choice
+        options:
+          - '4'
+          - '3'
+          - '2'
+        default: '4'
+      installed_npm_cache:
+        description: 'Reuse installed npm dependencies on exact lockfile match (experimental)'
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -68,7 +80,27 @@ jobs:
             echo "Excluded ${#files[@]} Filament patches for iOS CI"
           fi
 
+      # No partial cache restores: postinstall patches and native npm addons
+      # must match the lockfile, toolchain and effective CI patch set exactly.
+      - name: Identify installed npm cache toolchain
+        if: inputs.installed_npm_cache && hashFiles('package-lock.json') != ''
+        id: installed-npm-toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          fingerprint="$( { node --version; npm --version; sw_vers; uname -m; xcodebuild -version; printf '%s\n' "${ImageVersion:-unknown}"; } | shasum -a 256 | cut -c1-16 )"
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+
+      - name: Restore installed npm dependencies
+        if: inputs.installed_npm_cache && hashFiles('package-lock.json') != ''
+        id: installed-npm-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: node_modules
+          key: swytcho-installed-npm-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.installed-npm-toolchain.outputs.fingerprint }}-${{ hashFiles('package-lock.json', 'package.json', '.npmrc', 'patches/**', '.github/workflows/ios-build.yml') }}
+
       - name: Install JavaScript dependencies
+        if: steps.installed-npm-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -78,6 +110,19 @@ jobs:
             echo 'package-lock.json is missing; using npm install for this first build.'
             npm install --prefer-offline --no-audit --no-fund
           fi
+
+      - name: Verify installed React Native dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -e "const expected = require('./package.json').dependencies['react-native']; const installed = require('react-native/package.json').version; if (installed !== expected) throw new Error('React Native version mismatch: ' + installed + ' != ' + expected); console.log('React Native ' + installed + ' verified')"
+
+      - name: Save installed npm dependencies
+        if: inputs.installed_npm_cache && steps.installed-npm-cache.outputs.cache-hit != 'true' && steps.installed-npm-cache.outputs.cache-primary-key != ''
+        uses: actions/cache/save@v4
+        with:
+          path: node_modules
+          key: ${{ steps.installed-npm-cache.outputs.cache-primary-key }}
 
       - name: Exclude legacy Worklets Core from iOS CI
         shell: bash
@@ -208,6 +253,7 @@ jobs:
       - name: Compile iOS simulator app (no signing)
         env:
           SWYTCHO_COMPILATION_CACHE: ${{ inputs.compilation_cache && 'YES' || 'NO' }}
+          SWYTCHO_XCODE_JOBS: ${{ inputs.xcode_jobs }}
         shell: bash
         run: |
           set -euo pipefail
@@ -217,7 +263,7 @@ jobs:
             -configuration Release \
             -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath "$RUNNER_TEMP/swytcho-ios-derived" \
-            -jobs 3 \
+            -jobs "$SWYTCHO_XCODE_JOBS" \
             ARCHS=arm64 \
             ONLY_ACTIVE_ARCH=NO \
             CODE_SIGNING_ALLOWED=NO \
