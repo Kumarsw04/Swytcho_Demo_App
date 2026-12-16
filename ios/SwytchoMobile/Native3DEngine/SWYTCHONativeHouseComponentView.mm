@@ -2,6 +2,10 @@
 
 #import <MetalKit/MetalKit.h>
 #import <TargetConditionals.h>
+#if TARGET_OS_SIMULATOR
+#import <QuartzCore/CAEAGLLayer.h>
+#import <QuartzCore/CADisplayLink.h>
+#endif
 
 #import <react/renderer/components/SwytchoNativeHouseSpec/ComponentDescriptors.h>
 #import <react/renderer/components/SwytchoNativeHouseSpec/Props.h>
@@ -164,9 +168,37 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
                                         NSError * _Nullable error))completion;
 @end
 
+#if TARGET_OS_SIMULATOR
+// Filament owns the ES context, framebuffer and presentation.
+@interface SWYTCHOSimulatorGLSurface : UIView
+@end
+
+@implementation SWYTCHOSimulatorGLSurface
++ (Class)layerClass {
+  return [CAEAGLLayer class];
+}
+@end
+
+// CADisplayLink retains its target. The block captures the component weakly.
+@interface SWYTCHOSimulatorFrameTarget : NSObject
+@property (nonatomic, copy) void (^tick)(void);
+- (void)onFrame:(CADisplayLink *)link;
+@end
+
+@implementation SWYTCHOSimulatorFrameTarget
+- (void)onFrame:(CADisplayLink *)link {
+  if (self.tick) self.tick();
+}
+@end
+#endif
+
 @interface SWYTCHONativeHouseComponentView ()
     <RCTSWYTCHONativeHouseViewProtocol, MTKViewDelegate>
 - (void)updateRenderingState;
+- (UIView *)renderSurface;
+- (CGSize)renderDrawableSize;
+- (void)updateViewportForSize:(CGSize)size;
+- (void)drawFrame;
 - (void)loadSelectedModelPack;
 - (void)emitLoadedModelPack;
 - (void)applyModelCamera;
@@ -174,6 +206,11 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
 
 @implementation SWYTCHONativeHouseComponentView {
   MTKView *_metalView;
+#if TARGET_OS_SIMULATOR
+  SWYTCHOSimulatorGLSurface *_glView;
+  CADisplayLink *_glDisplayLink;
+  BOOL _useOpenGL;
+#endif
   UILabel *_statusLabel;
 
   filament::Engine *_engine;
@@ -263,39 +300,56 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
     self.backgroundColor =
         [UIColor colorWithRed:0.04 green:0.07 blue:0.10 alpha:1.0];
 
-    id<MTLDevice> device = _diagnosticStage >= 1
-        ? MTLCreateSystemDefaultDevice() : nil;
-
-    if (device) {
-      _metalView = [[MTKView alloc] initWithFrame:self.bounds
-                                          device:device];
-
-      _metalView.autoresizingMask =
-          UIViewAutoresizingFlexibleWidth |
-          UIViewAutoresizingFlexibleHeight;
-
-      _metalView.colorPixelFormat = MTLPixelFormatBGRA8Unorm;
-      _metalView.depthStencilPixelFormat = MTLPixelFormatDepth32Float;
-      _metalView.framebufferOnly = YES;
-      _metalView.preferredFramesPerSecond = 30;
+    filament::Engine::Backend backend = filament::Engine::Backend::METAL;
 #if TARGET_OS_SIMULATOR
-      // Only Filament owns rendering. Avoid allocating MTKView's own depth
-      // attachment and keep the simulator drawable at one pixel per point.
-      _metalView.depthStencilPixelFormat = MTLPixelFormatInvalid;
-      _metalView.autoResizeDrawable = NO;
-      _metalView.preferredFramesPerSecond = 15;
+    // Simulator only. Pass -SWYTCHOSimulatorUseMetal YES to compare
+    // against the existing Metal path in the same build.
+    _useOpenGL = ![[NSUserDefaults standardUserDefaults]
+        boolForKey:@"SWYTCHOSimulatorUseMetal"];
+    if (_diagnosticStage >= 1 && _useOpenGL) {
+      backend = filament::Engine::Backend::OPENGL;
+      _glView = [[SWYTCHOSimulatorGLSurface alloc] initWithFrame:self.bounds];
+      _glView.autoresizingMask =
+          UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+      _glView.opaque = YES;
+      _glView.contentScaleFactor = 1.0;
+      _glView.layer.contentsScale = 1.0;
+      _glView.layer.opaque = YES;
+      [self addSubview:_glView];
+      NSLog(@"SWYTCHO_DIAG: backend=OpenGL ES (simulator)");
+    }
 #endif
-      _metalView.paused = YES;
-      _metalView.enableSetNeedsDisplay = NO;
 
-      [self addSubview:_metalView];
+    if (_diagnosticStage >= 1 && ![self renderSurface]) {
+      id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+      if (device) {
+        backend = filament::Engine::Backend::METAL;
+        _metalView = [[MTKView alloc] initWithFrame:self.bounds device:device];
+        _metalView.autoresizingMask =
+            UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        _metalView.colorPixelFormat = MTLPixelFormatBGRA8Unorm;
+        _metalView.depthStencilPixelFormat = MTLPixelFormatDepth32Float;
+        _metalView.framebufferOnly = YES;
+        _metalView.preferredFramesPerSecond = 30;
+#if TARGET_OS_SIMULATOR
+        _metalView.depthStencilPixelFormat = MTLPixelFormatInvalid;
+        _metalView.autoResizeDrawable = NO;
+        _metalView.preferredFramesPerSecond = 15;
+#endif
+        _metalView.paused = YES;
+        _metalView.enableSetNeedsDisplay = NO;
+        [self addSubview:_metalView];
+        NSLog(@"SWYTCHO_DIAG: backend=Metal");
+      }
+    }
 
-      _engine = filament::Engine::create(
-          filament::Engine::Backend::METAL);
+    UIView *surface = [self renderSurface];
+    if (surface) {
+      _engine = filament::Engine::create(backend);
 
       if (_engine) {
         _swapChain = _engine->createSwapChain(
-            (__bridge void *)_metalView.layer);
+            (__bridge void *)surface.layer);
 
         _renderer = _engine->createRenderer();
         _filamentView = _engine->createView();
@@ -371,8 +425,25 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
           _renderer->setClearOptions(clearOptions);
 
           _metalView.delegate = self;
-
-          NSLog(@"SWYTCHO_FILAMENT: Metal engine initialized");
+#if TARGET_OS_SIMULATOR
+          if (_glView) {
+            SWYTCHOSimulatorFrameTarget *target =
+                [[SWYTCHOSimulatorFrameTarget alloc] init];
+            __weak SWYTCHONativeHouseComponentView *weakSelf = self;
+            target.tick = ^{
+              [weakSelf drawFrame];
+            };
+            _glDisplayLink = [CADisplayLink displayLinkWithTarget:target
+                selector:@selector(onFrame:)];
+            _glDisplayLink.preferredFramesPerSecond = 15;
+            _glDisplayLink.paused = YES;
+            [_glDisplayLink addToRunLoop:[NSRunLoop mainRunLoop]
+                forMode:NSRunLoopCommonModes];
+          }
+#endif
+          NSLog(@"SWYTCHO_FILAMENT: %@ engine initialized",
+                backend == filament::Engine::Backend::OPENGL
+                    ? @"OpenGL ES" : @"Metal");
         } // Core Filament objects available.
       }
     }
@@ -388,10 +459,10 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
                          _camera && _swapChain && _assetLoader && _resourceLoader &&
                          _materialProvider && _textureDecoder)
         ? @"SWYTCHO Filament initialized\nChoose a building to load"
-        : @"SWYTCHO: Metal renderer unavailable";
+        : @"SWYTCHO: native renderer unavailable";
 
     if (_diagnosticStage == 0) {
-      _statusLabel.text = @"SWYTCHO diagnostic: native Metal disabled";
+      _statusLabel.text = @"SWYTCHO diagnostic: native rendering disabled";
     } else if (_engine && _renderer && _filamentView && _scene &&
                _camera && _swapChain) {
       if (_diagnosticStage == 1) {
@@ -407,10 +478,28 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   return self;
 }
 
+- (UIView *)renderSurface {
+#if TARGET_OS_SIMULATOR
+  if (_glView) return _glView;
+#endif
+  return _metalView;
+}
+
+- (CGSize)renderDrawableSize {
+#if TARGET_OS_SIMULATOR
+  if (_glView) {
+    return CGSizeMake(std::ceil(_glView.bounds.size.width * _glView.layer.contentsScale),
+                      std::ceil(_glView.bounds.size.height * _glView.layer.contentsScale));
+  }
+#endif
+  return _metalView ? _metalView.drawableSize : CGSizeZero;
+}
+
 - (void)layoutSubviews {
   [super layoutSubviews];
 
-  _metalView.frame = self.bounds;
+  UIView *surface = [self renderSurface];
+  surface.frame = self.bounds;
 #if TARGET_OS_SIMULATOR
   if (_metalView && self.bounds.size.width >= 1 && self.bounds.size.height >= 1) {
     const CGSize size = CGSizeMake(std::ceil(self.bounds.size.width),
@@ -431,29 +520,39 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
 }
 
 - (void)updateRenderingState {
-  if (!_metalView) {
+  if (![self renderSurface]) {
     return;
   }
 
-  const CGSize size = _metalView.drawableSize;
+  const CGSize size = [self renderDrawableSize];
   const bool ready = _diagnosticStage >= 2 && self.window != nil &&
       _engine && _swapChain && _renderer && _filamentView && _scene && _camera &&
       size.width >= 1 && size.height >= 1;
 
   if (ready) {
-    [self mtkView:_metalView drawableSizeWillChange:size];
+    [self updateViewportForSize:size];
   }
 
-  if (_metalView.paused != !ready) {
+  BOOL wasPaused = _metalView ? _metalView.paused : YES;
+#if TARGET_OS_SIMULATOR
+  if (_glDisplayLink) wasPaused = _glDisplayLink.paused;
+#endif
+  if (wasPaused != !ready) {
     NSLog(@"SWYTCHO_DIAG: frame loop %@ drawable=%.0fx%.0f",
           ready ? @"enabled" : @"paused", size.width, size.height);
   }
   _metalView.paused = !ready;
+#if TARGET_OS_SIMULATOR
+  _glDisplayLink.paused = !ready;
+#endif
 }
 
 - (void)mtkView:(MTKView *)view
     drawableSizeWillChange:(CGSize)size {
+  [self updateViewportForSize:size];
+}
 
+- (void)updateViewportForSize:(CGSize)size {
   if (!_filamentView || !_camera ||
       size.width < 1 || size.height < 1) {
     return;
@@ -475,9 +574,14 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
 }
 
 - (void)drawInMTKView:(MTKView *)view {
+  [self drawFrame];
+}
+
+- (void)drawFrame {
+  const CGSize drawable = [self renderDrawableSize];
   if (_diagnosticStage < 2 || !self.window ||
       !_engine || !_renderer || !_swapChain || !_filamentView || !_scene ||
-      !_camera || view.drawableSize.width < 1 || view.drawableSize.height < 1 ||
+      !_camera || drawable.width < 1 || drawable.height < 1 ||
       UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
     return;
   }
@@ -511,7 +615,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   if (!_firstFrameAttemptLogged) {
     _firstFrameAttemptLogged = true;
     NSLog(@"SWYTCHO_DIAG: first beginFrame drawable=%.0fx%.0f",
-          view.drawableSize.width, view.drawableSize.height);
+          drawable.width, drawable.height);
   }
 
   if (_renderer->beginFrame(_swapChain)) {
@@ -675,7 +779,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   const float radius = std::max(
       std::sqrt(half.x * half.x + half.y * half.y + half.z * half.z),
       0.5f);
-  const CGSize drawable = _metalView.drawableSize;
+  const CGSize drawable = [self renderDrawableSize];
   const double aspect = drawable.height > 0
       ? static_cast<double>(drawable.width / drawable.height)
       : 1.0;
@@ -693,7 +797,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   _modelCenterZ = center.z;
   _modelCameraDistance = distance;
   [self applyModelCamera];
-  [self mtkView:_metalView drawableSizeWillChange:_metalView.drawableSize];
+  [self updateViewportForSize:[self renderDrawableSize]];
 
   _statusLabel.hidden = NO;
   _statusLabel.text = @"Loading 3D building...";
@@ -831,6 +935,10 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   ++_modelRequestVersion; // Reject callbacks that complete during teardown.
   _metalView.delegate = nil;
   _metalView.paused = YES;
+#if TARGET_OS_SIMULATOR
+  [_glDisplayLink invalidate];
+  _glDisplayLink = nil;
+#endif
 
   [self unloadCurrentModel];
 
