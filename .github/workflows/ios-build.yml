@@ -388,9 +388,10 @@ jobs:
           ditto "$APP" "$STAGING/Payload/SwytchoMobile.app"
           # Independent archives can be compressed concurrently after compilation.
           # Both must finish successfully before validation or artifact upload.
+          # Fast Patch 7: prioritize packaging latency over maximum dSYM compression.
           ditto -c -k --keepParent "$STAGING/Payload" "$RUNNER_TEMP/SwytchoMobile-device.ipa" &
           IPA_PID=$!
-          ditto -c -k --keepParent "$DSYM" "$RUNNER_TEMP/SwytchoMobile-device-dSYM.zip" &
+          ditto -c -k --zlibCompressionLevel 1 --keepParent "$DSYM" "$RUNNER_TEMP/SwytchoMobile-device-dSYM.zip" &
           DSYM_PID=$!
           IPA_STATUS=0
           DSYM_STATUS=0

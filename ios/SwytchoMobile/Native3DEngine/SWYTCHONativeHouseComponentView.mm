@@ -80,10 +80,21 @@ struct SWYTCHOObjectBinding {
   bool fallbackKey = false;
 };
 
-// Phase 3: borrow existing GLB renderables. AssetLoader owns all resources.
+// Phase 4: borrow existing GLB renderables. AssetLoader owns all resources.
+static constexpr double kSWYTCHOMaxPhaseStepsPerSecond = 24.0;
+static constexpr double kSWYTCHOMaxAnimationDelta = 0.05;
 struct SWYTCHOCableBinding {
   std::vector<utils::Entity> base;
   std::array<std::vector<utils::Entity>, 4> phases;
+  double pulseSpeed = 0.0;
+  double phaseProgress = 0.0;
+  int phase() const { return static_cast<int>(phaseProgress); }
+  bool advance(double dt) {
+    const int previous = phase();
+    phaseProgress = std::fmod(phaseProgress + dt * std::min(pulseSpeed * 4.0,
+        kSWYTCHOMaxPhaseStepsPerSecond), 4.0);
+    return previous != phase();
+  }
   bool complete() const {
     return std::all_of(phases.begin(), phases.end(), [](const auto &p) { return !p.empty(); });
   }
@@ -347,6 +358,8 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   std::set<utils::Entity> _wireMeshes;
   std::set<utils::Entity> _phaseMeshes;
   std::set<std::string> _energizedCables;
+  CFTimeInterval _lastCableFrame;
+  bool _loggedCableAnimation;
   int32_t _selectedFloor; // last requested React Native prop
   int32_t _openFloor;
   uint64_t _pickEpoch;
@@ -665,6 +678,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
     NSLog(@"SWYTCHO_DIAG: frame loop %@ drawable=%.0fx%.0f",
           ready ? @"enabled" : @"paused", size.width, size.height);
   }
+  if (!ready) _lastCableFrame = 0;
   _metalView.paused = !ready;
 #if TARGET_OS_SIMULATOR
   _glDisplayLink.paused = !ready;
@@ -707,6 +721,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
       !_engine || !_renderer || !_swapChain || !_filamentView || !_scene ||
       !_camera || drawable.width < 1 || drawable.height < 1 ||
       UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
+    _lastCableFrame = 0;
     return;
   }
 
@@ -746,6 +761,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
 
 
   [self advanceFloorCamera];
+  [self advanceElectricalAnimation];
 
   if (!_firstFrameAttemptLogged) {
     _firstFrameAttemptLogged = true;
@@ -1112,14 +1128,16 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   }
 }
 
-// Phase 3: use the same authored mesh names as Android. No mesh creation,
-// animation timers, material mutation, or guessed anchor coordinates.
+// Phase 4: use the same authored mesh names and cadence as Android.
+// No mesh creation, extra animation timers or material mutation.
 - (void)resetElectricalBindings {
   _cableModelId.clear();
   _cableTracks.clear();
   _wireMeshes.clear();
   _phaseMeshes.clear();
   _energizedCables.clear();
+  _lastCableFrame = 0;
+  _loggedCableAnimation = false;
 }
 
 - (void)bindElectricalCables {
@@ -1187,7 +1205,8 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
 - (void)updateElectricalFlow {
   // Decode only on prop changes or a newly loaded asset. Invalid/stale state
   // fails closed; missing connection states default to de-energized.
-  _energizedCables.clear();
+  std::set<std::string> active;
+  std::map<std::string, double> speeds;
   if (!_cableModelId.empty() && !_flowStateJson.empty() && _flowStateJson.size() <= 4 * 1024 * 1024) {
     NSData *data = [NSData dataWithBytes:_flowStateJson.data() length:_flowStateJson.size()];
     id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nullptr];
@@ -1197,7 +1216,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
     bool valid = [version isKindOfClass:[NSNumber class]] && [version doubleValue] == 1.0 &&
         model.length && _cableModelId == std::string(model.UTF8String) &&
         [cables isKindOfClass:[NSArray class]];
-    std::set<std::string> seen, active;
+    std::set<std::string> seen;
     if (valid) {
       for (id item in cables) {
         if (![item isKindOfClass:[NSDictionary class]]) { valid = false; break; }
@@ -1208,31 +1227,51 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
         }
         const std::string id(key.UTF8String);
         if (!_cableTracks.count(id) || !seen.insert(id).second) { valid = false; break; }
-        if ([on boolValue]) active.insert(id);
+        id speed = item[@"pulseSpeed"];
+        if (![speed isKindOfClass:[NSNumber class]] ||
+            CFGetTypeID((__bridge CFTypeRef)speed) == CFBooleanGetTypeID() ||
+            !std::isfinite([speed doubleValue]) || [speed doubleValue] < 0.0) {
+          valid = false; break;
+        }
+        if ([on boolValue]) {
+          active.insert(id);
+          speeds.emplace(id, std::min(6.0, [speed doubleValue]));
+        }
       }
     }
-    if (valid) _energizedCables.swap(active);
-    else NSLog(@"SWYTCHO_WIRE: rejected flow payload (schema, model or connection mismatch)");
+    if (!valid) {
+      active.clear();
+      speeds.clear();
+      NSLog(@"SWYTCHO_WIRE: rejected flow payload (schema, model, connection or speed mismatch)");
+    }
   }
+  for (auto &entry : _cableTracks) {
+    const bool on = active.count(entry.first) != 0;
+    if (!on || !_energizedCables.count(entry.first)) entry.second.phaseProgress = 0.0;
+    entry.second.pulseSpeed = on ? speeds.at(entry.first) : 0.0;
+  }
+  _energizedCables.swap(active);
+  // Do not accumulate elapsed time while all connections are off.
+  if (_energizedCables.empty()) _lastCableFrame = 0;
   [self applyCableVisibility];
   size_t drawable = 0;
   for (const auto &id : _energizedCables) {
     const auto found = _cableTracks.find(id);
     if (found != _cableTracks.end() && found->second.complete()) ++drawable;
   }
-  NSLog(@"SWYTCHO_WIRE: energized=%lu/%lu drawable=%lu staticPhase=0",
+  NSLog(@"SWYTCHO_WIRE: energized=%lu/%lu drawable=%lu animatedPhaseCount=4",
         (unsigned long)_energizedCables.size(), (unsigned long)_cableTracks.size(), (unsigned long)drawable);
 }
 
 - (void)applyCableVisibility {
   if (!_modelInScene || !_scene || !_currentAsset) return;
-  // Static preview of the first authored pulse sample. Continuous phase
-  // stepping, pulse speed and color overrides belong to Phase 4.
+  // Reconcile every phase on state/floor changes, including unbound meshes.
+  // GLB materials retain authored colors (same contract as Android).
   std::set<utils::Entity> wanted;
   for (const auto &id : _energizedCables) {
     const auto found = _cableTracks.find(id);
     if (found == _cableTracks.end() || !found->second.complete()) continue;
-    for (auto entity : found->second.phases[0]) {
+    for (auto entity : found->second.phases[found->second.phase()]) {
       const auto floor = _meshFloor.find(entity);
       if (_openFloor < 0 || (floor != _meshFloor.end() && floor->second == _openFloor)) wanted.insert(entity);
     }
@@ -1242,6 +1281,43 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
     const bool present = _scene->hasEntity(entity);
     if (show && !present) _scene->addEntity(entity);
     else if (!show && present) _scene->remove(entity);
+  }
+}
+
+- (void)advanceElectricalAnimation {
+  if (!_modelInScene || !_scene || !_currentAsset || _energizedCables.empty()) {
+    _lastCableFrame = 0;
+    return;
+  }
+  const CFTimeInterval now = CACurrentMediaTime();
+  const double elapsed = _lastCableFrame > 0 ? now - _lastCableFrame : 0;
+  _lastCableFrame = now;
+  // Ignore long pause/background gaps; clamp short gaps as on Android.
+  const double dt = elapsed > 0.25 ? 0.0 : std::max(0.0, std::min(elapsed, kSWYTCHOMaxAnimationDelta));
+  if (dt <= 0) return;
+  size_t changed = 0;
+  for (const auto &id : _energizedCables) {
+    const auto found = _cableTracks.find(id);
+    if (found == _cableTracks.end() || !found->second.complete()) continue;
+    auto &track = found->second;
+    const int oldPhase = track.phase();
+    if (!track.advance(dt)) continue;
+    // Only touch changed tracks. applyCableVisibility handles floor/state changes.
+    for (auto entity : track.phases[oldPhase]) {
+      if (_scene->hasEntity(entity)) _scene->remove(entity);
+    }
+    for (auto entity : track.phases[track.phase()]) {
+      const auto floor = _meshFloor.find(entity);
+      const bool show = _openFloor < 0 ||
+          (floor != _meshFloor.end() && floor->second == _openFloor);
+      if (show && !_scene->hasEntity(entity)) _scene->addEntity(entity);
+    }
+    ++changed;
+  }
+  if (changed && !_loggedCableAnimation) {
+    _loggedCableAnimation = true;
+    NSLog(@"SWYTCHO_WIRE_ANIM: first phase advance tracks=%lu energized=%lu maxStepsPerSecond=24",
+          (unsigned long)changed, (unsigned long)_energizedCables.size());
   }
 }
 
