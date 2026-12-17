@@ -5,6 +5,13 @@ name: SWYTCHO iOS Build Check
 on:
   workflow_dispatch:
     inputs:
+      build_target:
+        description: 'iOS target: simulator ZIP or physical iPhone IPA'
+        type: choice
+        options:
+          - simulator
+          - device
+        default: simulator
       compilation_cache:
         description: 'Reuse Xcode 26 compilation cache (experimental)'
         type: boolean
@@ -26,12 +33,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: swytcho-ios-${{ github.ref }}
+  group: swytcho-ios-${{ github.ref }}-${{ inputs.build_target }}
   cancel-in-progress: true
 
 jobs:
   ios-build:
-    name: iOS simulator compile (unsigned)
+    name: iOS ${{ inputs.build_target }} compile (unsigned)
     runs-on: macos-26-intel
     timeout-minutes: 90
     env:
@@ -251,27 +258,38 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/swytcho-xcode-cas
-          key: swytcho-xcode-cas-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode-cache-toolchain.outputs.fingerprint }}-release-arm64-${{ hashFiles('ios/Podfile', 'ios/Podfile.lock', 'package-lock.json', 'package.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: swytcho-xcode-cas-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode-cache-toolchain.outputs.fingerprint }}-release-arm64-${{ inputs.build_target }}-${{ hashFiles('ios/Podfile', 'ios/Podfile.lock', 'package-lock.json', 'package.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            swytcho-xcode-cas-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode-cache-toolchain.outputs.fingerprint }}-release-arm64-${{ hashFiles('ios/Podfile', 'ios/Podfile.lock', 'package-lock.json', 'package.json') }}-
+            swytcho-xcode-cas-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode-cache-toolchain.outputs.fingerprint }}-release-arm64-${{ inputs.build_target }}-${{ hashFiles('ios/Podfile', 'ios/Podfile.lock', 'package-lock.json', 'package.json') }}-
 
-      - name: Compile iOS simulator app (no signing)
+      - name: Compile selected iOS target (no signing)
         env:
           SWYTCHO_COMPILATION_CACHE: ${{ inputs.compilation_cache && 'YES' || 'NO' }}
           SWYTCHO_XCODE_JOBS: ${{ inputs.xcode_jobs }}
+          SWYTCHO_BUILD_TARGET: ${{ inputs.build_target }}
         shell: bash
         run: |
           set -euo pipefail
+          if [[ "$SWYTCHO_BUILD_TARGET" == device ]]; then
+            SDK=iphoneos
+            DESTINATION='generic/platform=iOS'
+          else
+            SDK=iphonesimulator
+            DESTINATION='generic/platform=iOS Simulator'
+          fi
+          echo "Building $SDK for $DESTINATION"
           xcodebuild \
             -workspace ios/SwytchoMobile.xcworkspace \
             -scheme SwytchoMobile \
             -configuration Release \
-            -destination 'generic/platform=iOS Simulator' \
+            -sdk "$SDK" \
+            -destination "$DESTINATION" \
             -derivedDataPath "$RUNNER_TEMP/swytcho-ios-derived" \
             -jobs "$SWYTCHO_XCODE_JOBS" \
             ARCHS=arm64 \
             ONLY_ACTIVE_ARCH=NO \
             CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
             COMPILER_INDEX_STORE_ENABLE=NO \
             COMPILATION_CACHE_ENABLE_CACHING="$SWYTCHO_COMPILATION_CACHE" \
             COMPILATION_CACHE_CAS_PATH="$RUNNER_TEMP/swytcho-xcode-cas" \
@@ -289,6 +307,7 @@ jobs:
           fi
 
       - name: Package iOS simulator app
+        if: inputs.build_target == 'simulator'
         shell: bash
 
         run: |
@@ -315,10 +334,48 @@ jobs:
           ditto -c -k "$STAGING" "$RUNNER_TEMP/SwytchoMobile-Simulator.zip"
 
       - name: Upload iOS simulator app
+        if: inputs.build_target == 'simulator'
         uses: actions/upload-artifact@v4
         with:
           name: swytcho-ios-simulator
           path: ${{ runner.temp }}/SwytchoMobile-Simulator.zip
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+      - name: Package physical iPhone IPA and crash symbols
+        if: inputs.build_target == 'device'
+        shell: bash
+        run: |
+          set -euo pipefail
+          PRODUCTS="$RUNNER_TEMP/swytcho-ios-derived/Build/Products/Release-iphoneos"
+          APP="$PRODUCTS/SwytchoMobile.app"
+          DSYM="$PRODUCTS/SwytchoMobile.app.dSYM"
+          test -d "$APP"
+          test -s "$APP/main.jsbundle"
+          test -d "$DSYM"
+          lipo -archs "$APP/SwytchoMobile" | grep -qw arm64
+          xcrun vtool -show-build "$APP/SwytchoMobile" | tee "$RUNNER_TEMP/swytcho-device-platform.txt"
+          grep -Eq 'platform[[:space:]]+IOS([[:space:]]|$)' "$RUNNER_TEMP/swytcho-device-platform.txt"
+          dwarfdump --uuid "$APP/SwytchoMobile"
+          dwarfdump --uuid "$DSYM"
+          STAGING="$(mktemp -d "$RUNNER_TEMP/swytcho-device.XXXXXX")"
+          mkdir -p "$STAGING/Payload"
+          ditto "$APP" "$STAGING/Payload/SwytchoMobile.app"
+          ditto -c -k --keepParent "$STAGING/Payload" "$RUNNER_TEMP/SwytchoMobile-device.ipa"
+          ditto -c -k --keepParent "$DSYM" "$RUNNER_TEMP/SwytchoMobile-device-dSYM.zip"
+          unzip -tq "$RUNNER_TEMP/SwytchoMobile-device.ipa"
+          echo 'Unsigned device IPA: cloud provider must sign before installing.'
+
+      - name: Upload physical iPhone IPA and crash symbols
+        if: inputs.build_target == 'device'
+        uses: actions/upload-artifact@v4
+        with:
+          name: swytcho-ios-device
+          path: |
+            ${{ runner.temp }}/SwytchoMobile-device.ipa
+            ${{ runner.temp }}/SwytchoMobile-device-dSYM.zip
+            ${{ runner.temp }}/swytcho-device-platform.txt
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
