@@ -2,6 +2,7 @@
 
 #import <MetalKit/MetalKit.h>
 #import <TargetConditionals.h>
+#import <QuartzCore/QuartzCore.h>
 #if TARGET_OS_SIMULATOR
 #import <QuartzCore/CAEAGLLayer.h>
 #import <QuartzCore/CADisplayLink.h>
@@ -19,6 +20,9 @@
 #include <filament/Scene.h>
 #include <filament/Camera.h>
 #include <filament/Viewport.h>
+#include <filament/TransformManager.h>
+#include <filament/RenderableManager.h>
+#include <filament/Box.h>
 
 #include <utils/Entity.h>
 #include <utils/EntityManager.h>
@@ -28,6 +32,10 @@
 #include <string>
 #include <algorithm>
 #include <cstdint>
+#include <map>
+#include <set>
+#include <vector>
+#include <utility>
 
 #include <filament/LightManager.h>
 
@@ -49,6 +57,42 @@ using namespace facebook::react;
 // stage without recompiling (when the simulator provider supports arguments).
 static constexpr int kSWYTCHODiagnosticStage = 3;
 static constexpr unsigned int kSWYTCHOWarmupFrames = 12;
+
+// Floor ordinals match config.json selectableFloors array indices (Android).
+// Store entity handles, never transient TransformManager instances across frames.
+struct SWYTCHOFloorBinding {
+  std::string id;
+  std::string label;
+  utils::Entity root;
+  std::vector<utils::Entity> meshes;
+  filament::Box worldBounds;
+  bool hasBounds = false;
+};
+
+struct SWYTCHOCameraPose {
+  double x = 0, y = 0, z = 0;
+  double distance = 0, yaw = 0, pitch = 0, zoom = 1;
+};
+
+static NSDictionary *SWYTCHOReadMetadata(id path) {
+  if (![path isKindOfClass:[NSString class]] || [path length] == 0) return nil;
+  NSData *data = [NSData dataWithContentsOfFile:(NSString *)path options:NSDataReadingMappedIfSafe error:nullptr];
+  if (!data || data.length == 0 || data.length > 4 * 1024 * 1024) return nil;
+  id result = [NSJSONSerialization JSONObjectWithData:data options:0 error:nullptr];
+  return [result isKindOfClass:[NSDictionary class]] ? result : nil;
+}
+
+static NSString *SWYTCHOString(id value) {
+  return [value isKindOfClass:[NSString class]] ? value : @"";
+}
+
+static bool SWYTCHOFiniteBounds(const filament::Box &box) {
+  return std::isfinite(box.center.x) && std::isfinite(box.center.y) &&
+      std::isfinite(box.center.z) && std::isfinite(box.halfExtent.x) &&
+      std::isfinite(box.halfExtent.y) && std::isfinite(box.halfExtent.z) &&
+      box.halfExtent.x >= 0 && box.halfExtent.y >= 0 && box.halfExtent.z >= 0 &&
+      !box.isEmpty();
+}
 
 
 #if TARGET_OS_SIMULATOR
@@ -208,7 +252,16 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
 - (void)handleModelPan:(UIPanGestureRecognizer *)gesture;
 - (void)handleModelPinch:(UIPinchGestureRecognizer *)gesture;
 - (void)handleModelTap:(UITapGestureRecognizer *)gesture;
-- (void)handlePickedEntity:(utils::Entity)entity requestVersion:(uint64_t)version;
+- (void)handlePickedEntity:(utils::Entity)entity requestVersion:(uint64_t)version
+                pickEpoch:(uint64_t)epoch;
+- (void)bindFloorMetadata;
+- (BOOL)applySelectedFloor:(int32_t)floor;
+- (void)emitFloorSelected:(int32_t)floor;
+- (void)advanceFloorCamera;
+- (void)resetFloorBindings;
+- (void)createFloorSelector;
+- (void)handleFloorButton:(UIButton *)button;
+- (void)updateFloorSelector;
 @end
 
 @implementation SWYTCHONativeHouseComponentView {
@@ -222,6 +275,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   UIPanGestureRecognizer *_orbitGesture;
   UIPinchGestureRecognizer *_zoomGesture;
   UITapGestureRecognizer *_pickGesture;
+  UIScrollView *_floorSelector;
   std::unique_ptr<utils::NameComponentManager> _nodeNames;
   double _orbitYaw;
   double _orbitPitch;
@@ -264,7 +318,18 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   std::string _modelPath;
   std::string _cameraMode;
   std::string _flowStateJson;
-  int32_t _selectedFloor;
+  int32_t _selectedFloor; // last requested React Native prop
+  int32_t _openFloor;
+  uint64_t _pickEpoch;
+  std::map<int32_t, SWYTCHOFloorBinding> _floors;
+  std::map<utils::Entity, int32_t> _meshFloor;
+  std::set<utils::Entity> _equipmentMeshes;
+  std::vector<utils::Entity> _hiddenFloorMeshes;
+  SWYTCHOCameraPose _overviewPose;
+  SWYTCHOCameraPose _floorCameraFrom;
+  SWYTCHOCameraPose _floorCameraTo;
+  CFTimeInterval _floorCameraStart;
+  bool _floorCameraAnimating;
 }
 
 + (ComponentDescriptorProvider)componentDescriptorProvider {
@@ -276,6 +341,9 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   if ((self = [super initWithFrame:frame])) {
     _props = std::make_shared<const SWYTCHONativeHouseProps>();
     _selectedFloor = -1;
+    _openFloor = -1;
+    _pickEpoch = 0;
+    _floorCameraAnimating = false;
     _modelRequestVersion = 0;
     _cameraNear = 0.1;
     _cameraFar = 500.0;
@@ -530,6 +598,10 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   }
 #endif
   _statusLabel.frame = CGRectInset(self.bounds, 16, 16);
+  if (_floorSelector) {
+    _floorSelector.frame = CGRectMake(0, std::max(0.0, double(self.bounds.size.height) - 42.0),
+                                      self.bounds.size.width, 42);
+  }
 
   [self updateRenderingState];
 }
@@ -612,6 +684,8 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
     if (_resourceLoader->asyncGetLoadProgress() >= 1.0f) {
       _modelLoading = false;
 
+      // Bind against the live GLB hierarchy before releasing source data.
+      [self bindFloorMetadata];
       // Source data is needed by gltfio until resource loading completes.
       _currentAsset->releaseSourceData();
       _resourceLoader->evictResourceData();
@@ -624,13 +698,19 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
       );
 
       _modelInScene = true;
+      [self createFloorSelector];
       _modelEventPending = true;
       _statusLabel.hidden = YES;
 
       NSLog(@"SWYTCHO_FILAMENT: Building added to scene");
+      if (_selectedFloor >= 0 && ![self applySelectedFloor:_selectedFloor]) {
+        [self emitFloorSelected:-1];
+      }
     }
   }
 
+
+  [self advanceFloorCamera];
 
   if (!_firstFrameAttemptLogged) {
     _firstFrameAttemptLogged = true;
@@ -692,6 +772,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
 }
 
 - (void)unloadCurrentModel {
+  [self resetFloorBindings];
   _firstModelFrameSubmitted = false;
   _modelEventPending = false;
   _modelCameraDistance = 0.0;
@@ -872,7 +953,8 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
 
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gesture {
   if (gesture == _orbitGesture || gesture == _zoomGesture || gesture == _pickGesture) {
-    return _modelInScene && _currentAsset && _camera && self.window != nil;
+    return _modelInScene && _currentAsset && _camera && self.window != nil &&
+        !_floorCameraAnimating;
   }
   return YES;
 }
@@ -892,7 +974,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
 }
 
 - (void)handleModelPan:(UIPanGestureRecognizer *)gesture {
-  if (!_modelInScene || !_camera || ![NSThread isMainThread]) return;
+  if (!_modelInScene || !_camera || _floorCameraAnimating || ![NSThread isMainThread]) return;
   if (gesture.state == UIGestureRecognizerStateBegan) {
     NSLog(@"SWYTCHO_INTERACTION: orbit began");
   }
@@ -909,7 +991,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
 }
 
 - (void)handleModelPinch:(UIPinchGestureRecognizer *)gesture {
-  if (!_modelInScene || !_camera || ![NSThread isMainThread]) return;
+  if (!_modelInScene || !_camera || _floorCameraAnimating || ![NSThread isMainThread]) return;
   if (gesture.state == UIGestureRecognizerStateBegan) {
     NSLog(@"SWYTCHO_INTERACTION: pinch began");
   }
@@ -924,7 +1006,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
 
 - (void)handleModelTap:(UITapGestureRecognizer *)gesture {
   if (gesture.state != UIGestureRecognizerStateRecognized || !_modelInScene ||
-      !_filamentView || !_currentAsset || ![NSThread isMainThread]) return;
+      !_filamentView || !_currentAsset || _floorCameraAnimating || ![NSThread isMainThread]) return;
   if ([[NSUserDefaults standardUserDefaults] boolForKey:@"SWYTCHODisablePicking"]) return;
   UIView *surface = [self renderSurface];
   const CGSize points = surface.bounds.size;
@@ -937,20 +1019,22 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   const uint32_t y = static_cast<uint32_t>(std::min<double>(pixels.height - 1,
       std::max<double>(0, pixels.height - 1 - std::floor(p.y * pixels.height / points.height))));
   const uint64_t version = _modelRequestVersion;
+  const uint64_t epoch = ++_pickEpoch;
   __weak SWYTCHONativeHouseComponentView *weakSelf = self;
   NSLog(@"SWYTCHO_INTERACTION: pick requested x=%u y=%u", x, y);
-  _filamentView->pick(x, y, [weakSelf, version](const filament::View::PickingQueryResult &result) {
+  _filamentView->pick(x, y, [weakSelf, version, epoch](const filament::View::PickingQueryResult &result) {
     const utils::Entity entity = result.renderable;
     dispatch_async(dispatch_get_main_queue(), ^{
       SWYTCHONativeHouseComponentView *strongSelf = weakSelf;
-      if (strongSelf) [strongSelf handlePickedEntity:entity requestVersion:version];
+      if (strongSelf) [strongSelf handlePickedEntity:entity requestVersion:version pickEpoch:epoch];
     });
   });
 }
 
-- (void)handlePickedEntity:(utils::Entity)entity requestVersion:(uint64_t)version {
-  if (version != _modelRequestVersion || !_currentAsset || !_modelInScene ||
-      !self.window) return;
+- (void)handlePickedEntity:(utils::Entity)entity requestVersion:(uint64_t)version
+                pickEpoch:(uint64_t)epoch {
+  if (version != _modelRequestVersion || epoch != _pickEpoch || !_currentAsset ||
+      !_modelInScene || _floorCameraAnimating || !self.window) return;
   if (entity.isNull()) {
     NSLog(@"SWYTCHO_INTERACTION: pick missed");
     return;
@@ -958,6 +1042,14 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   const auto *entities = _currentAsset->getRenderableEntities();
   const size_t count = _currentAsset->getRenderableEntityCount();
   if (!entities || std::find(entities, entities + count, entity) == entities + count) return;
+  const auto floor = _meshFloor.find(entity);
+  if (_openFloor >= 0 && (floor == _meshFloor.end() || floor->second != _openFloor)) return;
+  if (_openFloor < 0 && floor != _meshFloor.end() && !_equipmentMeshes.count(entity)) {
+    if (_eventEmitter && [self applySelectedFloor:floor->second]) {
+      [self emitFloorSelected:floor->second];
+    }
+    return;
+  }
   const char *name = _currentAsset->getName(entity);
   if (!name || !*name) {
     NSLog(@"SWYTCHO_INTERACTION: picked unnamed entity");
@@ -971,9 +1063,300 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
     event.assetKey = "";
     event.nodeName = name;
     event.category = "unmapped";
-    event.floor = -1;
+    event.floor = _openFloor;
     emitter->onObjectSelected(event);
   }
+}
+
+// Phase 1: map only explicit ModelPack floor groups, with the same ordinal
+// contract as Android. A facade without a mapped ancestor is never guessed.
+- (void)bindFloorMetadata {
+  [self resetFloorBindings];
+  if (!_currentAsset || !_engine) return;
+  NSDictionary *config = SWYTCHOReadMetadata(_loadedModelPackInfo[@"configurationPath"]);
+  NSDictionary *nodes = SWYTCHOReadMetadata(_loadedModelPackInfo[@"nodesPath"]);
+  id configVersion = config[@"schemaVersion"], nodesVersion = nodes[@"schemaVersion"];
+  if (![configVersion isKindOfClass:[NSNumber class]] || [configVersion intValue] != 2 ||
+      ![nodesVersion isKindOfClass:[NSNumber class]] || [nodesVersion intValue] != 2 ||
+      ![config[@"selectableFloors"] isKindOfClass:[NSArray class]] ||
+      ![nodes[@"nodes"] isKindOfClass:[NSArray class]]) {
+    NSLog(@"SWYTCHO_FLOOR: floor metadata unavailable or unsupported schema");
+    return; // overview remains usable
+  }
+  NSString *configID = SWYTCHOString(config[@"modelId"]);
+  if (configID.length && ![configID isEqualToString:SWYTCHOString(_loadedModelPackInfo[@"modelId"])]) {
+    NSLog(@"SWYTCHO_FLOOR: config modelId mismatch");
+    return;
+  }
+  NSArray *declared = config[@"selectableFloors"];
+  if (declared.count > INT32_MAX) return;
+  auto &tm = _engine->getTransformManager();
+  auto &rm = _engine->getRenderableManager();
+  std::map<utils::Entity, int32_t> roots;
+  std::set<std::string> ids, groupNames;
+  for (NSUInteger index = 0; index < declared.count; ++index) {
+    id entry = declared[index];
+    if (![entry isKindOfClass:[NSDictionary class]]) continue;
+    NSString *floorID = SWYTCHOString(entry[@"id"]);
+    NSString *group = SWYTCHOString(entry[@"groupNodeName"]);
+    NSString *label = SWYTCHOString(entry[@"label"]);
+    if (!floorID.length || !group.length || !ids.insert(floorID.UTF8String).second ||
+        !groupNames.insert(group.UTF8String).second) {
+      NSLog(@"SWYTCHO_FLOOR: invalid or duplicate floor at ordinal=%lu", (unsigned long)index);
+      // Ambiguous floor definitions fail closed; do not isolate the wrong floor.
+      [self resetFloorBindings];
+      return;
+    }
+    id ready = entry[@"floorGeometryReady"];
+    if (ready && (![ready isKindOfClass:[NSNumber class]] || ![ready boolValue])) continue;
+    utils::Entity root;
+    if (_currentAsset->getEntitiesByName(group.UTF8String, nullptr, 0) != 1 ||
+        _currentAsset->getEntitiesByName(group.UTF8String, &root, 1) != 1 ||
+        !tm.getInstance(root).isValid()) {
+      NSLog(@"SWYTCHO_FLOOR: missing or ambiguous group %@", group);
+      continue;
+    }
+    const int32_t ordinal = static_cast<int32_t>(index);
+    SWYTCHOFloorBinding binding;
+    binding.id = floorID.UTF8String;
+    binding.label = label.length ? label.UTF8String : floorID.UTF8String;
+    binding.root = root;
+    roots.emplace(root, ordinal);
+    _floors.emplace(ordinal, std::move(binding));
+  }
+
+  // Exclude roof geometry and preserve equipment-picking precedence as in
+  // Android. Full assetKey/category mapping belongs to Phase 2.
+  std::set<utils::Entity> roofRoots, equipmentRoots, solarRoots;
+  auto addNamedRoots = [&](NSString *name, std::set<utils::Entity> &out) {
+    if (!name.length) return;
+    const size_t count = _currentAsset->getEntitiesByName(name.UTF8String, nullptr, 0);
+    if (!count) return;
+    std::vector<utils::Entity> entities(count);
+    const size_t found = _currentAsset->getEntitiesByName(name.UTF8String, entities.data(), count);
+    out.insert(entities.begin(), entities.begin() + std::min(found, count));
+  };
+  NSString *roof = SWYTCHOString(config[@"roofGroup"]);
+  if (roof.length) addNamedRoots(roof, roofRoots);
+  for (id node in nodes[@"nodes"]) {
+    if (![node isKindOfClass:[NSDictionary class]]) continue;
+    NSString *name = SWYTCHOString(node[@"nodeName"]);
+    if (!roof.length && [name isEqualToString:@"swytcho_floor_roof"]) addNamedRoots(name, roofRoots);
+    id selectable = node[@"selectable"];
+    if (![selectable isKindOfClass:[NSNumber class]] || ![selectable boolValue]) continue;
+    NSString *category = [SWYTCHOString(node[@"category"]) lowercaseString];
+    if ([@[@"solar", @"ev", @"dg", @"pump"] containsObject:category]) {
+      addNamedRoots(name, equipmentRoots);
+      if ([category isEqualToString:@"solar"]) addNamedRoots(name, solarRoots);
+    }
+  }
+
+  const auto *meshes = _currentAsset->getRenderableEntities();
+  const size_t count = _currentAsset->getRenderableEntityCount();
+  for (size_t i = 0; meshes && i < count; ++i) {
+    const utils::Entity mesh = meshes[i];
+    int32_t ordinal = -1;
+    bool roofMesh = false, equipmentMesh = false, solarMesh = false;
+    for (utils::Entity ancestor = mesh; ancestor; ) {
+      const auto root = roots.find(ancestor);
+      if (ordinal < 0 && root != roots.end()) ordinal = root->second;
+      roofMesh |= roofRoots.count(ancestor) != 0;
+      equipmentMesh |= equipmentRoots.count(ancestor) != 0;
+      solarMesh |= solarRoots.count(ancestor) != 0;
+      const auto instance = tm.getInstance(ancestor);
+      if (!instance.isValid()) break;
+      ancestor = tm.getParent(instance);
+    }
+    if (equipmentMesh) _equipmentMeshes.insert(mesh);
+    if (ordinal < 0 || roofMesh || solarMesh) continue;
+    auto &binding = _floors.at(ordinal);
+    binding.meshes.push_back(mesh);
+    _meshFloor.emplace(mesh, ordinal);
+    const auto ri = rm.getInstance(mesh);
+    const auto ti = tm.getInstance(mesh);
+    if (!ri.isValid() || !ti.isValid()) continue;
+    const auto box = rigidTransform(rm.getAxisAlignedBoundingBox(ri), tm.getWorldTransform(ti));
+    if (!SWYTCHOFiniteBounds(box)) continue;
+    if (binding.hasBounds) binding.worldBounds.unionSelf(box);
+    else { binding.worldBounds = box; binding.hasBounds = true; }
+  }
+  size_t readyCount = 0;
+  for (const auto &item : _floors) {
+    const auto &floor = item.second;
+    if (floor.hasBounds && !floor.meshes.empty() && SWYTCHOFiniteBounds(floor.worldBounds)) ++readyCount;
+    NSLog(@"SWYTCHO_FLOOR: ordinal=%d id=%s meshes=%lu bounds=%d", item.first,
+          floor.id.c_str(), (unsigned long)floor.meshes.size(), floor.hasBounds);
+  }
+  NSLog(@"SWYTCHO_FLOOR: mapped=%lu/%lu renderables=%lu", (unsigned long)readyCount,
+        (unsigned long)declared.count, (unsigned long)_meshFloor.size());
+}
+
+- (void)resetFloorBindings {
+  ++_pickEpoch;
+  _floorCameraAnimating = false;
+  _openFloor = -1;
+  _floors.clear();
+  _meshFloor.clear();
+  _equipmentMeshes.clear();
+  // On unload the entire asset is removed/destroyed; never re-add stale handles.
+  _hiddenFloorMeshes.clear();
+  [_floorSelector removeFromSuperview];
+  _floorSelector = nil;
+}
+
+// Same functional floor selector as Android. This is also the fallback for
+// floors whose visible exterior is occluded by another mesh or a roof.
+- (void)createFloorSelector {
+  [_floorSelector removeFromSuperview];
+  _floorSelector = nil;
+  bool any = false;
+  for (const auto &item : _floors) {
+    if (item.second.hasBounds && !item.second.meshes.empty() &&
+        SWYTCHOFiniteBounds(item.second.worldBounds)) { any = true; break; }
+  }
+  if (!any) return;
+  _floorSelector = [[UIScrollView alloc] initWithFrame:CGRectZero];
+  _floorSelector.backgroundColor = [UIColor colorWithRed:0.07 green:0.15 blue:0.13 alpha:0.92];
+  _floorSelector.showsHorizontalScrollIndicator = NO;
+  _floorSelector.alwaysBounceHorizontal = NO;
+  _floorSelector.accessibilityIdentifier = @"swytcho.floorSelector";
+  CGFloat x = 8;
+  auto addButton = [&](NSString *label, int32_t ordinal) {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    [button setTitle:label forState:UIControlStateNormal];
+    [button setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    button.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+    button.tag = static_cast<NSInteger>(ordinal) + 1;
+    button.accessibilityLabel = ordinal < 0 ? @"Show complete building" :
+        [NSString stringWithFormat:@"Open %@", label];
+    button.layer.cornerRadius = 7;
+    [button addTarget:self action:@selector(handleFloorButton:) forControlEvents:UIControlEventTouchUpInside];
+    const CGFloat width = std::max<CGFloat>(52, [button sizeThatFits:CGSizeMake(300, 34)].width + 20);
+    button.frame = CGRectMake(x, 4, width, 34);
+    x += width + 6;
+    [_floorSelector addSubview:button];
+  };
+  addButton(@"ALL", -1);
+  for (const auto &item : _floors) {
+    if (!item.second.hasBounds || item.second.meshes.empty() ||
+        !SWYTCHOFiniteBounds(item.second.worldBounds)) continue;
+    NSString *label = [NSString stringWithUTF8String:item.second.label.c_str()];
+    addButton(label ?: [NSString stringWithFormat:@"Floor %d", item.first], item.first);
+  }
+  _floorSelector.contentSize = CGSizeMake(x + 2, 42);
+  [self addSubview:_floorSelector];
+  [self updateFloorSelector];
+  [self setNeedsLayout];
+}
+
+- (void)handleFloorButton:(UIButton *)button {
+  if (!_eventEmitter || button.superview != _floorSelector || !_modelInScene) return;
+  const int32_t ordinal = static_cast<int32_t>(button.tag - 1);
+  if ([self applySelectedFloor:ordinal]) [self emitFloorSelected:ordinal];
+}
+
+- (void)updateFloorSelector {
+  for (UIView *child in _floorSelector.subviews) {
+    if (![child isKindOfClass:[UIButton class]]) continue;
+    UIButton *button = (UIButton *)child;
+    const bool selected = button.tag == static_cast<NSInteger>(_openFloor) + 1;
+    button.backgroundColor = selected ? [UIColor colorWithRed:0.20 green:0.49 blue:0.34 alpha:1] :
+        [UIColor colorWithRed:0.15 green:0.26 blue:0.22 alpha:1];
+    button.accessibilityTraits = UIAccessibilityTraitButton |
+        (selected ? UIAccessibilityTraitSelected : UIAccessibilityTraitNone);
+  }
+}
+
+- (void)emitFloorSelected:(int32_t)floor {
+  if (!_eventEmitter) return;
+  const auto emitter = std::static_pointer_cast<const SWYTCHONativeHouseEventEmitter>(_eventEmitter);
+  SWYTCHONativeHouseEventEmitter::OnFloorSelected event{};
+  event.floor = floor;
+  emitter->onFloorSelected(event);
+}
+
+- (BOOL)applySelectedFloor:(int32_t)floor {
+  if (!_modelInScene || !_currentAsset || !_scene || !_camera) return NO;
+  if (floor == _openFloor) return YES;
+  if (floor < -1) return NO;
+  const auto target = _floors.find(floor);
+  if (floor >= 0 && (target == _floors.end() || target->second.meshes.empty() ||
+      !target->second.hasBounds || !SWYTCHOFiniteBounds(target->second.worldBounds))) {
+    NSLog(@"SWYTCHO_FLOOR: unavailable ordinal=%d", floor);
+    return NO;
+  }
+
+  SWYTCHOCameraPose from{_modelCenterX, _modelCenterY, _modelCenterZ,
+      _modelCameraDistance, _orbitYaw, _orbitPitch, _zoomFactor};
+  SWYTCHOCameraPose to = _overviewPose;
+  if (floor >= 0) {
+    // Actual world-space mesh bounds, not a building-wide Y-band estimate.
+    const auto &box = target->second.worldBounds;
+    const double radius = std::max(0.01, std::hypot(std::hypot(double(box.halfExtent.x),
+        double(box.halfExtent.y)), double(box.halfExtent.z)));
+    const CGSize size = [self renderDrawableSize];
+    const double aspect = size.height > 0 ? size.width / size.height : 1.0;
+    const double halfFov = 45.0 * 3.141592653589793 / 360.0;
+    const double limited = std::min(halfFov, std::atan(std::tan(halfFov) * aspect));
+    const double distance = radius / std::sin(std::max(0.1, limited)) * 1.2;
+    if (!std::isfinite(distance) || distance <= 0) return NO;
+    to = {box.center.x, box.center.y, box.center.z, distance, 0.0,
+          1.5707963267948966, 1.0};
+    // During a reverse transition, keep the originally saved overview pose.
+    if (_openFloor < 0 && !_floorCameraAnimating) _overviewPose = from;
+  }
+
+  ++_pickEpoch;
+  // Restore previous visibility before applying a new isolation. No transforms
+  // or source assets are mutated; remove/add only renderable entities.
+  for (const auto entity : _hiddenFloorMeshes) _scene->addEntity(entity);
+  _hiddenFloorMeshes.clear();
+  if (floor >= 0) {
+    const auto *meshes = _currentAsset->getRenderableEntities();
+    const size_t count = _currentAsset->getRenderableEntityCount();
+    for (size_t i = 0; meshes && i < count; ++i) {
+      const auto found = _meshFloor.find(meshes[i]);
+      if (found != _meshFloor.end() && found->second == floor) continue;
+      _scene->remove(meshes[i]);
+      _hiddenFloorMeshes.push_back(meshes[i]);
+    }
+    NSLog(@"SWYTCHO_FLOOR: opening ordinal=%d label=%s visible=%lu hidden=%lu", floor,
+          target->second.label.c_str(), (unsigned long)target->second.meshes.size(),
+          (unsigned long)_hiddenFloorMeshes.size());
+  } else {
+    NSLog(@"SWYTCHO_FLOOR: restoring building");
+  }
+  _openFloor = floor;
+  [self updateFloorSelector];
+  _floorCameraFrom = from;
+  _floorCameraTo = to;
+  _floorCameraStart = CACurrentMediaTime();
+  _floorCameraAnimating = true;
+  return YES;
+}
+
+- (void)advanceFloorCamera {
+  if (!_floorCameraAnimating || !_camera) return;
+  const double t = std::max(0.0, std::min(1.0, (CACurrentMediaTime() - _floorCameraStart) / 0.45));
+  const double eased = t * t * (3.0 - 2.0 * t);
+  auto mix = [eased](double a, double b) { return a + (b - a) * eased; };
+  const auto &a = _floorCameraFrom;
+  const auto &b = _floorCameraTo;
+  _modelCenterX = mix(a.x, b.x);
+  _modelCenterY = mix(a.y, b.y);
+  _modelCenterZ = mix(a.z, b.z);
+  _orbitYaw = a.yaw + std::remainder(b.yaw - a.yaw, 6.283185307179586) * eased;
+  _orbitPitch = mix(a.pitch, b.pitch);
+  _modelCameraDistance = mix(a.distance * a.zoom, b.distance * b.zoom);
+  _zoomFactor = 1.0;
+  if (t >= 1.0) {
+    _modelCameraDistance = b.distance;
+    _orbitYaw = b.yaw;
+    _zoomFactor = b.zoom;
+    _floorCameraAnimating = false;
+    NSLog(@"SWYTCHO_FLOOR: %@ ordinal=%d", _openFloor >= 0 ? @"opened" : @"restored", _openFloor);
+  }
+  [self applyModelCamera];
 }
 
 - (void)loadSelectedModelPack {
@@ -1067,6 +1450,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
     NSLog(@"SWYTCHO_ENGINE: flow state received bytes=%lu (native cable rendering not connected)",
           (unsigned long)_flowStateJson.size());
   }
+  const bool floorChanged = _selectedFloor != newProps.selectedFloor;
   _selectedFloor = newProps.selectedFloor;
 
   if (_modelPath != previousModelPath) {
@@ -1084,7 +1468,12 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
     }
   }
 
-  if (cameraChanged) {
+  if (_modelPath == previousModelPath && floorChanged && _modelInScene) {
+    if (![self applySelectedFloor:_selectedFloor]) {
+      [self emitFloorSelected:_openFloor];
+    }
+  }
+  if (cameraChanged && _openFloor < 0 && !_floorCameraAnimating) {
     [self resetModelOrbit];
     [self applyModelCamera];
     NSLog(@"SWYTCHO_INTERACTION: camera mode=%s", _cameraMode.c_str());
