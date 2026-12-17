@@ -51,7 +51,7 @@ jobs:
 
     steps:
       - name: Check out SWYTCHO
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Use Xcode 26
         shell: bash
@@ -68,9 +68,11 @@ jobs:
           xcodebuild -version
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: '22.13.1'
+          # Explicit caches below own dependency caching. Avoid a second restore/save.
+          package-manager-cache: false
 
       - name: Exclude unavailable Filament patch on iOS CI
         shell: bash
@@ -100,14 +102,14 @@ jobs:
       - name: Restore installed npm dependencies
         if: inputs.installed_npm_cache && hashFiles('package-lock.json') != ''
         id: installed-npm-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: node_modules
           key: swytcho-installed-npm-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.installed-npm-toolchain.outputs.fingerprint }}-${{ hashFiles('package-lock.json', 'package.json', '.npmrc', 'patches/**', 'scripts/**') }}
 
       - name: Cache npm downloads
         if: steps.installed-npm-cache.outputs.cache-hit != 'true'
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.npm
           key: swytcho-npm-v1-${{ runner.os }}-${{ runner.arch }}-node22-${{ hashFiles('package-lock.json', 'package.json') }}
@@ -134,7 +136,7 @@ jobs:
 
       - name: Save installed npm dependencies
         if: inputs.installed_npm_cache && steps.installed-npm-cache.outputs.cache-hit != 'true' && steps.installed-npm-cache.outputs.cache-primary-key != ''
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: node_modules
           key: ${{ steps.installed-npm-cache.outputs.cache-primary-key }}
@@ -157,7 +159,7 @@ jobs:
           node -e "const c = require('./react-native.config.js'); if (c.dependencies['react-native-worklets-core'].platforms.ios !== null) process.exit(1); console.log('Worklets Core iOS exclusion configured')"
 
       - name: Cache CocoaPods downloads
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/Library/Caches/CocoaPods
           key: swytcho-pods-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ios/Podfile', 'ios/Podfile.lock', 'package-lock.json', 'package.json') }}
@@ -169,7 +171,7 @@ jobs:
       - name: Restore React Native iOS binary downloads
         if: inputs.rn_binary_cache
         id: rn-binary-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: ~/Library/Caches/ReactNative
           key: swytcho-rn-binaries-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json', 'package.json', 'ios/Podfile', 'patches/**') }}
@@ -185,7 +187,7 @@ jobs:
 
       - name: Save React Native iOS binary downloads
         if: inputs.rn_binary_cache && steps.rn-binary-cache.outputs.cache-hit != 'true' && steps.rn-binary-cache.outputs.cache-primary-key != ''
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: ~/Library/Caches/ReactNative
           key: ${{ steps.rn-binary-cache.outputs.cache-primary-key }}
@@ -277,7 +279,7 @@ jobs:
 
       - name: Restore Xcode compilation cache
         if: inputs.compilation_cache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/swytcho-xcode-cas
           key: swytcho-xcode-cas-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode-cache-toolchain.outputs.fingerprint }}-release-arm64-${{ inputs.build_target }}-${{ hashFiles('ios/Podfile', 'ios/Podfile.lock', 'package-lock.json', 'package.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -357,7 +359,7 @@ jobs:
 
       - name: Upload iOS simulator app
         if: inputs.build_target == 'simulator'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: swytcho-ios-simulator
           path: ${{ runner.temp }}/SwytchoMobile-Simulator.zip
@@ -403,7 +405,7 @@ jobs:
 
       - name: Upload physical iPhone IPA and crash symbols
         if: inputs.build_target == 'device'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: swytcho-ios-device
           path: |
@@ -416,7 +418,7 @@ jobs:
 
       - name: Upload diagnostic build log on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: swytcho-ios-build-log
           path: ${{ runner.temp }}/swytcho-xcodebuild.log

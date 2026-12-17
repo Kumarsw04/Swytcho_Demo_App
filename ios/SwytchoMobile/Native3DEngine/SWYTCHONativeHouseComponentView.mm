@@ -1,6 +1,7 @@
 #import "SWYTCHONativeHouseComponentView.h"
 
 #import <MetalKit/MetalKit.h>
+#import <CoreFoundation/CoreFoundation.h>
 #import <TargetConditionals.h>
 #import <QuartzCore/QuartzCore.h>
 #if TARGET_OS_SIMULATOR
@@ -33,6 +34,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <map>
+#include <array>
 #include <set>
 #include <vector>
 #include <utility>
@@ -76,6 +78,15 @@ struct SWYTCHOObjectBinding {
   std::string category;
   bool overviewEquipment = false;
   bool fallbackKey = false;
+};
+
+// Phase 3: borrow existing GLB renderables. AssetLoader owns all resources.
+struct SWYTCHOCableBinding {
+  std::vector<utils::Entity> base;
+  std::array<std::vector<utils::Entity>, 4> phases;
+  bool complete() const {
+    return std::all_of(phases.begin(), phases.end(), [](const auto &p) { return !p.empty(); });
+  }
 };
 
 struct SWYTCHOCameraPose {
@@ -264,6 +275,10 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
 - (void)handlePickedEntity:(utils::Entity)entity requestVersion:(uint64_t)version
                 pickEpoch:(uint64_t)epoch;
 - (void)bindFloorMetadata;
+- (void)bindElectricalCables;
+- (void)updateElectricalFlow;
+- (void)applyCableVisibility;
+- (void)resetElectricalBindings;
 - (BOOL)applySelectedFloor:(int32_t)floor;
 - (void)emitFloorSelected:(int32_t)floor;
 - (void)advanceFloorCamera;
@@ -327,6 +342,11 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   std::string _modelPath;
   std::string _cameraMode;
   std::string _flowStateJson;
+  std::string _cableModelId;
+  std::map<std::string, SWYTCHOCableBinding> _cableTracks;
+  std::set<utils::Entity> _wireMeshes;
+  std::set<utils::Entity> _phaseMeshes;
+  std::set<std::string> _energizedCables;
   int32_t _selectedFloor; // last requested React Native prop
   int32_t _openFloor;
   uint64_t _pickEpoch;
@@ -698,6 +718,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
 
       // Bind against the live GLB hierarchy before releasing source data.
       [self bindFloorMetadata];
+      [self bindElectricalCables];
       // Source data is needed by gltfio until resource loading completes.
       _currentAsset->releaseSourceData();
       _resourceLoader->evictResourceData();
@@ -710,6 +731,8 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
       );
 
       _modelInScene = true;
+      // Apply the current payload before the first visible model frame.
+      [self updateElectricalFlow];
       [self createFloorSelector];
       _modelEventPending = true;
       _statusLabel.hidden = YES;
@@ -784,6 +807,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
 }
 
 - (void)unloadCurrentModel {
+  [self resetElectricalBindings];
   [self resetFloorBindings];
   _firstModelFrameSubmitted = false;
   _modelEventPending = false;
@@ -1054,6 +1078,8 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   const auto *entities = _currentAsset->getRenderableEntities();
   const size_t count = _currentAsset->getRenderableEntityCount();
   if (!entities || std::find(entities, entities + count, entity) == entities + count) return;
+  // Wires are presentation geometry, not selectable equipment or floors.
+  if (_wireMeshes.count(entity)) return;
   const auto floor = _meshFloor.find(entity);
   if (_openFloor >= 0 && (floor == _meshFloor.end() || floor->second != _openFloor)) return;
   if (_openFloor < 0 && floor != _meshFloor.end() && !_equipmentMeshes.count(entity)) {
@@ -1083,6 +1109,139 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
     event.category = binding.category;
     event.floor = ordinal;
     emitter->onObjectSelected(event);
+  }
+}
+
+// Phase 3: use the same authored mesh names as Android. No mesh creation,
+// animation timers, material mutation, or guessed anchor coordinates.
+- (void)resetElectricalBindings {
+  _cableModelId.clear();
+  _cableTracks.clear();
+  _wireMeshes.clear();
+  _phaseMeshes.clear();
+  _energizedCables.clear();
+}
+
+- (void)bindElectricalCables {
+  [self resetElectricalBindings];
+  if (!_currentAsset || !_engine) return;
+  // First discover every authored wire, even if network metadata is invalid.
+  // Unbound phase meshes must never become visible as false energized wires.
+  std::map<std::string, SWYTCHOCableBinding> authored;
+  const std::string prefix = "swytcho_wire__";
+  const auto *meshes = _currentAsset->getRenderableEntities();
+  const size_t meshCount = _currentAsset->getRenderableEntityCount();
+  for (size_t i = 0; meshes && i < meshCount; ++i) {
+    const char *raw = _currentAsset->getName(meshes[i]);
+    if (!raw) continue;
+    const std::string name(raw);
+    if (name.compare(0, prefix.size(), prefix) != 0) continue;
+    const auto split = name.rfind("__");
+    if (split == std::string::npos || split <= prefix.size()) continue;
+    const auto id = name.substr(prefix.size(), split - prefix.size());
+    const auto suffix = name.substr(split + 2);
+    _wireMeshes.insert(meshes[i]);
+    if (suffix == "base") {
+      authored[id].base.push_back(meshes[i]);
+    } else if (suffix.compare(0, 6, "phase_") == 0) {
+      _phaseMeshes.insert(meshes[i]);
+      if (suffix.size() == 7 && suffix[6] >= '0' && suffix[6] <= '3') {
+        authored[id].phases[suffix[6] - '0'].push_back(meshes[i]);
+      }
+    }
+  }
+  NSDictionary *network = SWYTCHOReadMetadata(_loadedModelPackInfo[@"electricalNetworkPath"]);
+  NSString *model = SWYTCHOString(_loadedModelPackInfo[@"modelId"]);
+  id version = network[@"schemaVersion"];
+  id connections = network[@"connections"];
+  if (!model.length || ![version isKindOfClass:[NSNumber class]] || [version doubleValue] != 1.0 ||
+      ![SWYTCHOString(network[@"modelId"]) isEqualToString:model] ||
+      ![connections isKindOfClass:[NSArray class]]) {
+    NSLog(@"SWYTCHO_WIRE: no compatible network; overlays hidden count=%lu", (unsigned long)_phaseMeshes.size());
+    return;
+  }
+  std::set<std::string> ids;
+  for (id item in connections) {
+    NSString *key = [item isKindOfClass:[NSDictionary class]] ? SWYTCHOString(item[@"id"]) : @"";
+    if (!key.length || !ids.insert(key.UTF8String).second) {
+      NSLog(@"SWYTCHO_WIRE: invalid or duplicate connection ID; overlays disabled");
+      return;
+    }
+  }
+  _cableModelId = model.UTF8String;
+  size_t complete = 0, baseCount = 0, boundPhaseCount = 0, missingBase = 0;
+  for (const auto &id : ids) {
+    auto &track = authored[id];
+    if (track.complete()) ++complete;
+    if (track.base.empty()) ++missingBase;
+    baseCount += track.base.size();
+    for (const auto &phase : track.phases) boundPhaseCount += phase.size();
+    _cableTracks.emplace(id, std::move(track));
+  }
+  NSLog(@"SWYTCHO_WIRE: bound connections=%lu/%lu baseEntities=%lu phaseEntities=%lu missingBase=%lu missingPhases=%lu unboundPhases=%lu",
+        (unsigned long)complete, (unsigned long)ids.size(), (unsigned long)baseCount,
+        (unsigned long)boundPhaseCount, (unsigned long)missingBase,
+        (unsigned long)(ids.size() - complete), (unsigned long)(_phaseMeshes.size() - boundPhaseCount));
+}
+
+- (void)updateElectricalFlow {
+  // Decode only on prop changes or a newly loaded asset. Invalid/stale state
+  // fails closed; missing connection states default to de-energized.
+  _energizedCables.clear();
+  if (!_cableModelId.empty() && !_flowStateJson.empty() && _flowStateJson.size() <= 4 * 1024 * 1024) {
+    NSData *data = [NSData dataWithBytes:_flowStateJson.data() length:_flowStateJson.size()];
+    id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nullptr];
+    NSDictionary *root = [json isKindOfClass:[NSDictionary class]] ? json : nil;
+    id version = root[@"schemaVersion"], cables = root[@"cables"];
+    NSString *model = SWYTCHOString(root[@"modelId"]);
+    bool valid = [version isKindOfClass:[NSNumber class]] && [version doubleValue] == 1.0 &&
+        model.length && _cableModelId == std::string(model.UTF8String) &&
+        [cables isKindOfClass:[NSArray class]];
+    std::set<std::string> seen, active;
+    if (valid) {
+      for (id item in cables) {
+        if (![item isKindOfClass:[NSDictionary class]]) { valid = false; break; }
+        NSString *key = SWYTCHOString(item[@"connectionId"]);
+        id on = item[@"energized"];
+        if (!key.length || !on || CFGetTypeID((__bridge CFTypeRef)on) != CFBooleanGetTypeID()) {
+          valid = false; break;
+        }
+        const std::string id(key.UTF8String);
+        if (!_cableTracks.count(id) || !seen.insert(id).second) { valid = false; break; }
+        if ([on boolValue]) active.insert(id);
+      }
+    }
+    if (valid) _energizedCables.swap(active);
+    else NSLog(@"SWYTCHO_WIRE: rejected flow payload (schema, model or connection mismatch)");
+  }
+  [self applyCableVisibility];
+  size_t drawable = 0;
+  for (const auto &id : _energizedCables) {
+    const auto found = _cableTracks.find(id);
+    if (found != _cableTracks.end() && found->second.complete()) ++drawable;
+  }
+  NSLog(@"SWYTCHO_WIRE: energized=%lu/%lu drawable=%lu staticPhase=0",
+        (unsigned long)_energizedCables.size(), (unsigned long)_cableTracks.size(), (unsigned long)drawable);
+}
+
+- (void)applyCableVisibility {
+  if (!_modelInScene || !_scene || !_currentAsset) return;
+  // Static preview of the first authored pulse sample. Continuous phase
+  // stepping, pulse speed and color overrides belong to Phase 4.
+  std::set<utils::Entity> wanted;
+  for (const auto &id : _energizedCables) {
+    const auto found = _cableTracks.find(id);
+    if (found == _cableTracks.end() || !found->second.complete()) continue;
+    for (auto entity : found->second.phases[0]) {
+      const auto floor = _meshFloor.find(entity);
+      if (_openFloor < 0 || (floor != _meshFloor.end() && floor->second == _openFloor)) wanted.insert(entity);
+    }
+  }
+  for (auto entity : _phaseMeshes) {
+    const bool show = wanted.count(entity) != 0;
+    const bool present = _scene->hasEntity(entity);
+    if (show && !present) _scene->addEntity(entity);
+    else if (!show && present) _scene->remove(entity);
   }
 }
 
@@ -1412,6 +1571,8 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
     NSLog(@"SWYTCHO_FLOOR: restoring building");
   }
   _openFloor = floor;
+  // Floor restoration can re-add old phase meshes. Reconcile before drawing.
+  [self applyCableVisibility];
   [self updateFloorSelector];
   _floorCameraFrom = from;
   _floorCameraTo = to;
@@ -1532,8 +1693,8 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   _cameraMode = newProps.cameraMode;
   if (_flowStateJson != newProps.flowStateJson) {
     _flowStateJson = newProps.flowStateJson;
-    NSLog(@"SWYTCHO_ENGINE: flow state received bytes=%lu (native cable rendering not connected)",
-          (unsigned long)_flowStateJson.size());
+    if (_modelPath == previousModelPath && _modelInScene) [self updateElectricalFlow];
+    else NSLog(@"SWYTCHO_ENGINE: flow state queued bytes=%lu", (unsigned long)_flowStateJson.size());
   }
   const bool floorChanged = _selectedFloor != newProps.selectedFloor;
   _selectedFloor = newProps.selectedFloor;
