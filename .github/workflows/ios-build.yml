@@ -28,6 +28,10 @@ on:
         description: 'Reuse installed npm dependencies on exact lockfile match (experimental)'
         type: boolean
         default: true
+      rn_binary_cache:
+        description: 'Reuse downloaded React Native and Hermes iOS binaries'
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -67,14 +71,6 @@ jobs:
         with:
           node-version: '22.13.1'
 
-      - name: Cache npm downloads
-        uses: actions/cache@v4
-        with:
-          path: ~/.npm
-          key: swytcho-npm-v1-${{ runner.os }}-${{ runner.arch }}-node22-${{ hashFiles('package-lock.json', 'package.json') }}
-          restore-keys: |
-            swytcho-npm-v1-${{ runner.os }}-${{ runner.arch }}-node22-
-
       - name: Exclude unavailable Filament patch on iOS CI
         shell: bash
         run: |
@@ -96,7 +92,9 @@ jobs:
         run: |
           set -euo pipefail
           fingerprint="$( { node --version; npm --version; sw_vers; uname -m; xcodebuild -version; printf '%s\n' "${ImageVersion:-unknown}"; } | shasum -a 256 | cut -c1-16 )"
-          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+          # Include the actual install and patch-exclusion steps, not unrelated CI edits.
+          install_fingerprint="$(ruby -ryaml -rdigest -e 'w = YAML.load_file(ARGV[0]); names = ["Exclude unavailable Filament patch on iOS CI", "Install JavaScript dependencies"]; steps = w.fetch("jobs").fetch("ios-build").fetch("steps"); puts Digest::SHA256.hexdigest(names.map { |n| steps.find { |s| s["name"] == n }.fetch("run") }.join("\n"))[0,16]' .github/workflows/ios-build.yml)"
+          echo "fingerprint=$fingerprint-$install_fingerprint" >> "$GITHUB_OUTPUT"
 
       - name: Restore installed npm dependencies
         if: inputs.installed_npm_cache && hashFiles('package-lock.json') != ''
@@ -104,7 +102,16 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: node_modules
-          key: swytcho-installed-npm-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.installed-npm-toolchain.outputs.fingerprint }}-${{ hashFiles('package-lock.json', 'package.json', '.npmrc', 'patches/**', '.github/workflows/ios-build.yml') }}
+          key: swytcho-installed-npm-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.installed-npm-toolchain.outputs.fingerprint }}-${{ hashFiles('package-lock.json', 'package.json', '.npmrc', 'patches/**', 'scripts/**') }}
+
+      - name: Cache npm downloads
+        if: steps.installed-npm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: swytcho-npm-v1-${{ runner.os }}-${{ runner.arch }}-node22-${{ hashFiles('package-lock.json', 'package.json') }}
+          restore-keys: |
+            swytcho-npm-v1-${{ runner.os }}-${{ runner.arch }}-node22-
 
       - name: Install JavaScript dependencies
         if: steps.installed-npm-cache.outputs.cache-hit != 'true'
@@ -156,17 +163,31 @@ jobs:
           restore-keys: |
             swytcho-pods-v1-${{ runner.os }}-${{ runner.arch }}-
 
+      # RN 0.88.1 maintains a separate shared tarball cache outside CocoaPods.
+      # Cache downloads only; always run pod install and native Codegen.
+      - name: Restore React Native iOS binary downloads
+        if: inputs.rn_binary_cache
+        id: rn-binary-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/Library/Caches/ReactNative
+          key: swytcho-rn-binaries-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json', 'package.json', 'ios/Podfile', 'patches/**') }}
+
       - name: Install CocoaPods dependencies
         shell: bash
         run: |
           set -euo pipefail
           pod --version
           cd ios
-          pod install
+          pod install --no-repo-update
           test -d SwytchoMobile.xcworkspace
 
-      - name: Print available Xcode schemes
-        run: xcodebuild -list -workspace ios/SwytchoMobile.xcworkspace
+      - name: Save React Native iOS binary downloads
+        if: inputs.rn_binary_cache && steps.rn-binary-cache.outputs.cache-hit != 'true' && steps.rn-binary-cache.outputs.cache-primary-key != ''
+        uses: actions/cache/save@v4
+        with:
+          path: ~/Library/Caches/ReactNative
+          key: ${{ steps.rn-binary-cache.outputs.cache-primary-key }}
 
       - name: Register SWYTCHO native iOS view and AVFoundation
         shell: bash
