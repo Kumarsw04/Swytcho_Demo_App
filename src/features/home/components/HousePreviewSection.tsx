@@ -353,7 +353,7 @@ export default function HousePreviewSection() {
           </View>
         </View>
 
-        {selectedObject && !isFloorOpen ? (
+        {selectedObject && selectedObject.category !== 'floor' ? (
           <>
             {selectedObject.assetKey ? (
               <Text style={styles.dataHint}>
@@ -373,6 +373,11 @@ export default function HousePreviewSection() {
               </Text>
             ) : null}
 
+            {selectedObject.floor >= 0 ? (
+              <Text style={styles.dataHint}>
+                Floor ordinal: {selectedObject.floor}
+              </Text>
+            ) : null}
             <Text style={styles.infoText}>
               This information comes from the native model-selection event.
               Electrical associations are not yet verified.

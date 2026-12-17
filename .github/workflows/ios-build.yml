@@ -1,5 +1,6 @@
 name: SWYTCHO iOS Build Check
 
+# Fast-build profile: physical iPhone by default; retain all four existing speed patches.
 # Run deliberately while we establish the iOS native implementation.
 # Later, add push / pull_request triggers once builds are reliable.
 on:
@@ -11,7 +12,7 @@ on:
         options:
           - simulator
           - device
-        default: simulator
+        default: device
       compilation_cache:
         description: 'Reuse Xcode 26 compilation cache (experimental)'
         type: boolean
@@ -383,8 +384,20 @@ jobs:
           STAGING="$(mktemp -d "$RUNNER_TEMP/swytcho-device.XXXXXX")"
           mkdir -p "$STAGING/Payload"
           ditto "$APP" "$STAGING/Payload/SwytchoMobile.app"
-          ditto -c -k --keepParent "$STAGING/Payload" "$RUNNER_TEMP/SwytchoMobile-device.ipa"
-          ditto -c -k --keepParent "$DSYM" "$RUNNER_TEMP/SwytchoMobile-device-dSYM.zip"
+          # Independent archives can be compressed concurrently after compilation.
+          # Both must finish successfully before validation or artifact upload.
+          ditto -c -k --keepParent "$STAGING/Payload" "$RUNNER_TEMP/SwytchoMobile-device.ipa" &
+          IPA_PID=$!
+          ditto -c -k --keepParent "$DSYM" "$RUNNER_TEMP/SwytchoMobile-device-dSYM.zip" &
+          DSYM_PID=$!
+          IPA_STATUS=0
+          DSYM_STATUS=0
+          wait "$IPA_PID" || IPA_STATUS=$?
+          wait "$DSYM_PID" || DSYM_STATUS=$?
+          if (( IPA_STATUS != 0 || DSYM_STATUS != 0 )); then
+            echo "Device archive failed: IPA=$IPA_STATUS dSYM=$DSYM_STATUS" >&2
+            exit 1
+          fi
           unzip -tq "$RUNNER_TEMP/SwytchoMobile-device.ipa"
           echo 'Unsigned device IPA: cloud provider must sign before installing.'
 

@@ -69,6 +69,15 @@ struct SWYTCHOFloorBinding {
   bool hasBounds = false;
 };
 
+// Logical metadata identity, shared by every renderable under its GLB root.
+struct SWYTCHOObjectBinding {
+  std::string assetKey;
+  std::string nodeName;
+  std::string category;
+  bool overviewEquipment = false;
+  bool fallbackKey = false;
+};
+
 struct SWYTCHOCameraPose {
   double x = 0, y = 0, z = 0;
   double distance = 0, yaw = 0, pitch = 0, zoom = 1;
@@ -324,6 +333,9 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   std::map<int32_t, SWYTCHOFloorBinding> _floors;
   std::map<utils::Entity, int32_t> _meshFloor;
   std::set<utils::Entity> _equipmentMeshes;
+  std::map<utils::Entity, SWYTCHOObjectBinding> _objectRoots;
+  std::map<utils::Entity, utils::Entity> _meshObjectRoot;
+  std::map<utils::Entity, utils::Entity> _meshOverviewRoot;
   std::vector<utils::Entity> _hiddenFloorMeshes;
   SWYTCHOCameraPose _overviewPose;
   SWYTCHOCameraPose _floorCameraFrom;
@@ -1050,20 +1062,26 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
     }
     return;
   }
-  const char *name = _currentAsset->getName(entity);
-  if (!name || !*name) {
-    NSLog(@"SWYTCHO_INTERACTION: picked unnamed entity");
-    return;
-  }
-  NSLog(@"SWYTCHO_INTERACTION: picked node=%s", name);
-  // Raw node identification only. Do not invent asset keys or floor mappings.
+  // Resolve a logical asset, not a material primitive or guessed mesh name.
+  // An unmapped wall/facade/room never generates a fake appliance event.
+  const auto &lookup = _openFloor < 0 ? _meshOverviewRoot : _meshObjectRoot;
+  const auto mapped = lookup.find(entity);
+  if (mapped == lookup.end()) return;
+  const auto object = _objectRoots.find(mapped->second);
+  if (object == _objectRoots.end()) return;
+  const auto &binding = object->second;
+  if (_openFloor < 0 && !binding.overviewEquipment) return;
+  const int32_t ordinal = floor == _meshFloor.end() ? -1 : floor->second;
+  NSLog(@"SWYTCHO_OBJECT: selected assetKey=%s node=%s category=%s floor=%d fallback=%d",
+        binding.assetKey.c_str(), binding.nodeName.c_str(), binding.category.c_str(),
+        ordinal, binding.fallbackKey);
   if (_eventEmitter) {
     const auto emitter = std::static_pointer_cast<const SWYTCHONativeHouseEventEmitter>(_eventEmitter);
     SWYTCHONativeHouseEventEmitter::OnObjectSelected event{};
-    event.assetKey = "";
-    event.nodeName = name;
-    event.category = "unmapped";
-    event.floor = _openFloor;
+    event.assetKey = binding.assetKey;
+    event.nodeName = binding.nodeName;
+    event.category = binding.category;
+    event.floor = ordinal;
     emitter->onObjectSelected(event);
   }
 }
@@ -1125,8 +1143,8 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
     _floors.emplace(ordinal, std::move(binding));
   }
 
-  // Exclude roof geometry and preserve equipment-picking precedence as in
-  // Android. Full assetKey/category mapping belongs to Phase 2.
+  // Exclude roof geometry and preserve Android's overview equipment precedence.
+  // Inside an isolated floor, accept explicit selectable, keyed object metadata.
   std::set<utils::Entity> roofRoots, equipmentRoots, solarRoots;
   auto addNamedRoots = [&](NSString *name, std::set<utils::Entity> &out) {
     if (!name.length) return;
@@ -1138,16 +1156,58 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   };
   NSString *roof = SWYTCHOString(config[@"roofGroup"]);
   if (roof.length) addNamedRoots(roof, roofRoots);
+  std::set<utils::Entity> ambiguousRoots;
+  NSUInteger metadataIndex = 0;
+  NSUInteger fallbackKeys = 0;
   for (id node in nodes[@"nodes"]) {
+    const NSUInteger index = metadataIndex++;
     if (![node isKindOfClass:[NSDictionary class]]) continue;
     NSString *name = SWYTCHOString(node[@"nodeName"]);
     if (!roof.length && [name isEqualToString:@"swytcho_floor_roof"]) addNamedRoots(name, roofRoots);
     id selectable = node[@"selectable"];
     if (![selectable isKindOfClass:[NSNumber class]] || ![selectable boolValue]) continue;
-    NSString *category = [SWYTCHOString(node[@"category"]) lowercaseString];
-    if ([@[@"solar", @"ev", @"dg", @"pump"] containsObject:category]) {
+    NSString *category = [[SWYTCHOString(node[@"category"])
+        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+    if (!name.length || !category.length) continue;
+    const bool overview = [@[@"solar", @"ev", @"dg", @"pump"] containsObject:category];
+    if (overview) {
       addNamedRoots(name, equipmentRoots);
       if ([category isEqualToString:@"solar"]) addNamedRoots(name, solarRoots);
+    }
+    // Structural/route categories are not appliance identity, even if a pack
+    // marks them selectable for a separate interaction mode.
+    if ([@[@"floor", @"roof", @"building", @"room", @"wall", @"walls", @"slab",
+           @"partition", @"facade", @"structure", @"structural", @"geometry",
+           @"wire", @"cable", @"connection", @"anchor", @"none", @"unmapped"] containsObject:category]) continue;
+    NSString *key = SWYTCHOString(node[@"assetKey"]);
+    bool fallback = false;
+    if (![key stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].length) {
+      if (!overview) continue; // do not invent individual appliance IDs
+      // Compatibility with Android UniversalHouseMetadata's legacy fallback.
+      key = [NSString stringWithFormat:@"equipment:%@:%lu", category, (unsigned long)index];
+      fallback = true;
+      ++fallbackKeys;
+    }
+    const size_t matches = _currentAsset->getEntitiesByName(name.UTF8String, nullptr, 0);
+    if (!matches || (!overview && matches != 1)) {
+      NSLog(@"SWYTCHO_OBJECT: missing or ambiguous root %@ matches=%lu", name, (unsigned long)matches);
+      continue;
+    }
+    std::set<utils::Entity> named;
+    addNamedRoots(name, named);
+    SWYTCHOObjectBinding candidate{key.UTF8String, name.UTF8String, category.UTF8String, overview, fallback};
+    for (const auto root : named) {
+      if (roots.count(root) || roofRoots.count(root) || ambiguousRoots.count(root)) continue;
+      const auto existing = _objectRoots.find(root);
+      if (existing != _objectRoots.end()) {
+        if (existing->second.assetKey != candidate.assetKey || existing->second.category != candidate.category) {
+          _objectRoots.erase(existing);
+          ambiguousRoots.insert(root);
+          NSLog(@"SWYTCHO_OBJECT: conflicting metadata for root %@", name);
+        }
+      } else {
+        _objectRoots.emplace(root, candidate);
+      }
     }
   }
 
@@ -1157,7 +1217,19 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
     const utils::Entity mesh = meshes[i];
     int32_t ordinal = -1;
     bool roofMesh = false, equipmentMesh = false, solarMesh = false;
+    utils::Entity objectRoot{}, overviewRoot{};
+    bool objectResolved = false, overviewResolved = false;
     for (utils::Entity ancestor = mesh; ancestor; ) {
+      // Nearest declared logical object wins; ambiguous roots block fallback.
+      if (!objectResolved && (ambiguousRoots.count(ancestor) || _objectRoots.count(ancestor))) {
+        objectResolved = true;
+        if (!ambiguousRoots.count(ancestor)) objectRoot = ancestor;
+      }
+      if (!overviewResolved && equipmentRoots.count(ancestor)) {
+        overviewResolved = true;
+        const auto overview = _objectRoots.find(ancestor);
+        if (overview != _objectRoots.end() && overview->second.overviewEquipment) overviewRoot = ancestor;
+      }
       const auto root = roots.find(ancestor);
       if (ordinal < 0 && root != roots.end()) ordinal = root->second;
       roofMesh |= roofRoots.count(ancestor) != 0;
@@ -1168,6 +1240,13 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
       ancestor = tm.getParent(instance);
     }
     if (equipmentMesh) _equipmentMeshes.insert(mesh);
+    if (overviewRoot && !roofRoots.count(overviewRoot)) _meshOverviewRoot.emplace(mesh, overviewRoot);
+    if (objectRoot && !roofRoots.count(objectRoot)) {
+      const auto &object = _objectRoots.at(objectRoot);
+      if (object.overviewEquipment || (ordinal >= 0 && !roofMesh && !solarMesh)) {
+        _meshObjectRoot.emplace(mesh, objectRoot);
+      }
+    }
     if (ordinal < 0 || roofMesh || solarMesh) continue;
     auto &binding = _floors.at(ordinal);
     binding.meshes.push_back(mesh);
@@ -1180,6 +1259,9 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
     if (binding.hasBounds) binding.worldBounds.unionSelf(box);
     else { binding.worldBounds = box; binding.hasBounds = true; }
   }
+  NSLog(@"SWYTCHO_OBJECT: model=%@ roots=%lu renderables=%lu legacyFallbackKeys=%lu ambiguousRoots=%lu",
+        SWYTCHOString(_loadedModelPackInfo[@"modelId"]), (unsigned long)_objectRoots.size(),
+        (unsigned long)_meshObjectRoot.size(), (unsigned long)fallbackKeys, (unsigned long)ambiguousRoots.size());
   size_t readyCount = 0;
   for (const auto &item : _floors) {
     const auto &floor = item.second;
@@ -1198,6 +1280,9 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   _floors.clear();
   _meshFloor.clear();
   _equipmentMeshes.clear();
+  _objectRoots.clear();
+  _meshObjectRoot.clear();
+  _meshOverviewRoot.clear();
   // On unload the entire asset is removed/destroyed; never re-add stale handles.
   _hiddenFloorMeshes.clear();
   [_floorSelector removeFromSuperview];
