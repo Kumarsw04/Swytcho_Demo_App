@@ -1225,8 +1225,8 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
         if (!key.length || !on || CFGetTypeID((__bridge CFTypeRef)on) != CFBooleanGetTypeID()) {
           valid = false; break;
         }
-        const std::string id(key.UTF8String);
-        if (!_cableTracks.count(id) || !seen.insert(id).second) { valid = false; break; }
+        const std::string connectionId(key.UTF8String);
+        if (!_cableTracks.count(connectionId) || !seen.insert(connectionId).second) { valid = false; break; }
         id speed = item[@"pulseSpeed"];
         if (![speed isKindOfClass:[NSNumber class]] ||
             CFGetTypeID((__bridge CFTypeRef)speed) == CFBooleanGetTypeID() ||
@@ -1234,8 +1234,8 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
           valid = false; break;
         }
         if ([on boolValue]) {
-          active.insert(id);
-          speeds.emplace(id, std::min(6.0, [speed doubleValue]));
+          active.insert(connectionId);
+          speeds.emplace(connectionId, std::min(6.0, [speed doubleValue]));
         }
       }
     }
