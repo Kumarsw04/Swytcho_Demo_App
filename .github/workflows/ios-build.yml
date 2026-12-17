@@ -141,6 +141,17 @@ jobs:
           path: node_modules
           key: ${{ steps.installed-npm-cache.outputs.cache-primary-key }}
 
+      # Fast-build preflight: reject shared engine state regressions before pod install/Xcode.
+      # Keep the verified CAS and dependency caches unchanged.
+      - name: Validate shared electrical state synchronization
+        shell: bash
+        run: |
+          set -euo pipefail
+          CHECK_DIR="$(mktemp -d "$RUNNER_TEMP/swytcho-sync.XXXXXX")"
+          mkdir -p "$CHECK_DIR/types"
+          node ./node_modules/typescript/bin/tsc --target ES2020 --module Node16 --moduleResolution Node16 --strict --skipLibCheck --typeRoots "$CHECK_DIR/types" --rootDir src/features/three-d-engine --outDir "$CHECK_DIR/out" src/features/three-d-engine/bridge/electricalStateSync.ts
+          node src/features/three-d-engine/validation/electricalSync.cjs "$CHECK_DIR/out"
+
       - name: Exclude legacy Worklets Core from iOS CI
         shell: bash
         run: |
