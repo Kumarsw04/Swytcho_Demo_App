@@ -149,7 +149,7 @@ jobs:
           set -euo pipefail
           CHECK_DIR="$(mktemp -d "$RUNNER_TEMP/swytcho-sync.XXXXXX")"
           mkdir -p "$CHECK_DIR/types"
-          node ./node_modules/typescript/bin/tsc --target ES2020 --module Node16 --moduleResolution Node16 --strict --skipLibCheck --typeRoots "$CHECK_DIR/types" --rootDir src/features/three-d-engine --outDir "$CHECK_DIR/out" src/features/three-d-engine/bridge/electricalStateSync.ts
+          node ./node_modules/typescript/bin/tsc --ignoreConfig --target ES2020 --module Node16 --moduleResolution Node16 --strict --skipLibCheck --typeRoots "$CHECK_DIR/types" --rootDir src/features/three-d-engine --outDir "$CHECK_DIR/out" src/features/three-d-engine/bridge/electricalStateSync.ts
           node src/features/three-d-engine/validation/electricalSync.cjs "$CHECK_DIR/out"
 
       - name: Exclude legacy Worklets Core from iOS CI
