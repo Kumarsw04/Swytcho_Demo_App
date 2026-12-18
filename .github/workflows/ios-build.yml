@@ -74,6 +74,12 @@ jobs:
           # Explicit caches below own dependency caching. Avoid a second restore/save.
           package-manager-cache: false
 
+      # Fast-build preflight: no network or npm dependencies required.
+      # The six hosted packs are audited explicitly on the developer machine.
+      - name: Validate ModelPack contract before dependency restore
+        shell: bash
+        run: node --experimental-strip-types src/features/three-d-engine/validation/modelPackAudit.cjs --self-test
+
       - name: Exclude unavailable Filament patch on iOS CI
         shell: bash
         run: |
@@ -400,7 +406,8 @@ jobs:
           # Independent archives can be compressed concurrently after compilation.
           # Both must finish successfully before validation or artifact upload.
           # Fast Patch 7: prioritize packaging latency over maximum dSYM compression.
-          ditto -c -k --keepParent "$STAGING/Payload" "$RUNNER_TEMP/SwytchoMobile-device.ipa" &
+          # Fast Patch 10: use fast ZIP compression for the already-staged device app.
+          ditto -c -k --zlibCompressionLevel 1 --keepParent "$STAGING/Payload" "$RUNNER_TEMP/SwytchoMobile-device.ipa" &
           IPA_PID=$!
           ditto -c -k --zlibCompressionLevel 1 --keepParent "$DSYM" "$RUNNER_TEMP/SwytchoMobile-device-dSYM.zip" &
           DSYM_PID=$!

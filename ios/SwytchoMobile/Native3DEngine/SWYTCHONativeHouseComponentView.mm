@@ -271,6 +271,9 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
 @interface SWYTCHONativeHouseComponentView ()
     <RCTSWYTCHONativeHouseViewProtocol, MTKViewDelegate, UIGestureRecognizerDelegate>
 - (void)updateRenderingState;
+- (void)handleApplicationActivity:(NSNotification *)notification;
+- (void)resetPerformanceWindow;
+- (void)recordFrameSubmission:(bool)accepted cpuSeconds:(double)seconds;
 - (UIView *)renderSurface;
 - (CGSize)renderDrawableSize;
 - (void)updateViewportForSize:(CGSize)size;
@@ -326,6 +329,16 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   uint64_t _modelRequestVersion;
   double _cameraNear;
   double _cameraFar;
+  uint32_t _viewportWidth;
+  uint32_t _viewportHeight;
+  double _projectionNear;
+  double _projectionFar;
+  BOOL _applicationActive;
+  CFTimeInterval _performanceWindowStart;
+  unsigned int _performanceAttempts;
+  unsigned int _performanceAccepted;
+  double _performanceCpuSeconds;
+  double _performanceMaxCpuSeconds;
   NSDictionary *_loadedModelPackInfo;
 
   filament::gltfio::MaterialProvider *_materialProvider;
@@ -606,6 +619,12 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
     [self addSubview:_statusLabel];
     [self resetModelOrbit];
     [self installModelGestures:[self renderSurface]];
+    _applicationActive = UIApplication.sharedApplication.applicationState == UIApplicationStateActive;
+    NSNotificationCenter *activityCenter = [NSNotificationCenter defaultCenter];
+    [activityCenter addObserver:self selector:@selector(handleApplicationActivity:)
+                           name:UIApplicationWillResignActiveNotification object:nil];
+    [activityCenter addObserver:self selector:@selector(handleApplicationActivity:)
+                           name:UIApplicationDidBecomeActiveNotification object:nil];
   }
 
   return self;
@@ -656,13 +675,46 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   [self updateRenderingState];
 }
 
+- (void)handleApplicationActivity:(NSNotification *)notification {
+  // UIKit delivers these application lifecycle notifications on the main thread.
+  _applicationActive = [notification.name isEqualToString:UIApplicationDidBecomeActiveNotification];
+  [self updateRenderingState];
+}
+
+- (void)resetPerformanceWindow {
+  _performanceWindowStart = 0;
+  _performanceAttempts = 0;
+  _performanceAccepted = 0;
+  _performanceCpuSeconds = 0;
+  _performanceMaxCpuSeconds = 0;
+}
+
+- (void)recordFrameSubmission:(bool)accepted cpuSeconds:(double)seconds {
+  // Aggregate CPU submission diagnostics only; not GPU completion or display FPS.
+  if (!_modelInScene) return;
+  const CFTimeInterval now = CACurrentMediaTime();
+  if (_performanceWindowStart == 0) _performanceWindowStart = now;
+  ++_performanceAttempts;
+  if (accepted) ++_performanceAccepted;
+  _performanceCpuSeconds += seconds;
+  _performanceMaxCpuSeconds = std::max(_performanceMaxCpuSeconds, seconds);
+  const double elapsed = now - _performanceWindowStart;
+  if (elapsed < 5.0) return;
+  NSLog(@"SWYTCHO_PERF: window=%.2fs attempts=%u accepted=%u skipped=%u submitFPS=%.1f cpuAvgMs=%.2f cpuMaxMs=%.2f",
+        elapsed, _performanceAttempts, _performanceAccepted,
+        _performanceAttempts - _performanceAccepted, _performanceAccepted / elapsed,
+        1000.0 * _performanceCpuSeconds / _performanceAttempts,
+        1000.0 * _performanceMaxCpuSeconds);
+  [self resetPerformanceWindow];
+}
+
 - (void)updateRenderingState {
   if (![self renderSurface]) {
     return;
   }
 
   const CGSize size = [self renderDrawableSize];
-  const bool ready = _diagnosticStage >= 2 && self.window != nil &&
+  const bool ready = _diagnosticStage >= 2 && self.window != nil && _applicationActive &&
       _engine && _swapChain && _renderer && _filamentView && _scene && _camera &&
       size.width >= 1 && size.height >= 1;
 
@@ -678,7 +730,10 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
     NSLog(@"SWYTCHO_DIAG: frame loop %@ drawable=%.0fx%.0f",
           ready ? @"enabled" : @"paused", size.width, size.height);
   }
-  if (!ready) _lastCableFrame = 0;
+  if (!ready) {
+    _lastCableFrame = 0;
+    [self resetPerformanceWindow];
+  }
   _metalView.paused = !ready;
 #if TARGET_OS_SIMULATOR
   _glDisplayLink.paused = !ready;
@@ -699,7 +754,15 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   uint32_t width = static_cast<uint32_t>(size.width);
   uint32_t height = static_cast<uint32_t>(size.height);
 
-  _filamentView->setViewport({0, 0, width, height});
+  const bool viewportChanged = width != _viewportWidth || height != _viewportHeight;
+  if (!viewportChanged && _projectionNear == _cameraNear && _projectionFar == _cameraFar) return;
+  if (viewportChanged) {
+    _filamentView->setViewport({0, 0, width, height});
+    _viewportWidth = width;
+    _viewportHeight = height;
+  }
+  _projectionNear = _cameraNear;
+  _projectionFar = _cameraFar;
 
   double aspect =
       static_cast<double>(width) / static_cast<double>(height);
@@ -720,7 +783,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   if (_diagnosticStage < 2 || !self.window ||
       !_engine || !_renderer || !_swapChain || !_filamentView || !_scene ||
       !_camera || drawable.width < 1 || drawable.height < 1 ||
-      UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
+      !_applicationActive || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
     _lastCableFrame = 0;
     return;
   }
@@ -769,11 +832,14 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
           drawable.width, drawable.height);
   }
 
-  if (_renderer->beginFrame(_swapChain)) {
+  const CFTimeInterval submitStart = CACurrentMediaTime();
+  const bool accepted = _renderer->beginFrame(_swapChain);
+  if (accepted) {
     if (!_firstFrameSubmitted) NSLog(@"SWYTCHO_DIAG: first beginFrame accepted");
     _renderer->render(_filamentView);
     if (!_firstFrameSubmitted) NSLog(@"SWYTCHO_DIAG: first render returned");
     _renderer->endFrame();
+    [self recordFrameSubmission:true cpuSeconds:CACurrentMediaTime() - submitStart];
     if (!_firstFrameSubmitted) {
       _firstFrameSubmitted = true;
       NSLog(@"SWYTCHO_DIAG: first frame submitted");
@@ -794,6 +860,8 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
     if (_modelEventPending) {
       [self emitLoadedModelPack];
     }
+  } else {
+    [self recordFrameSubmission:false cpuSeconds:CACurrentMediaTime() - submitStart];
   }
 }
 
@@ -823,6 +891,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
 }
 
 - (void)unloadCurrentModel {
+  [self resetPerformanceWindow];
   [self resetElectricalBindings];
   [self resetFloorBindings];
   _firstModelFrameSubmitted = false;
@@ -1804,6 +1873,9 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
 }
 
 - (void)dealloc {
+  NSNotificationCenter *activityCenter = [NSNotificationCenter defaultCenter];
+  [activityCenter removeObserver:self name:UIApplicationWillResignActiveNotification object:nil];
+  [activityCenter removeObserver:self name:UIApplicationDidBecomeActiveNotification object:nil];
   ++_modelRequestVersion; // Reject callbacks that complete during teardown.
   _metalView.delegate = nil;
   _metalView.paused = YES;
