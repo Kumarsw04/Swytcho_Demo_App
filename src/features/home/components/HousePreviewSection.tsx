@@ -1,4 +1,4 @@
-import React, {useEffect, useMemo, useRef, useState} from 'react';
+import React, {useEffect, useMemo, useState} from 'react';
 import {useIsFocused} from '@react-navigation/native';
 import {
   BackHandler,
@@ -26,16 +26,7 @@ import {
   serializeFlowState,
 } from '../../three-d-engine/bridge/flowStatePayload';
 
-import {
-  applyElectricalUpdate,
-  disconnectElectricalSync,
-  startElectricalSync,
-  type ElectricalSyncSession,
-} from '../../three-d-engine/bridge/electricalStateSync';
-
 type CameraMode = 'front' | 'top';
-type ExternalTest = Readonly<{session: ElectricalSyncSession; result: string}>;
-
 
 // Display names are for the test screen only. Simulation presets are read
 // dynamically from whichever ModelPack supplies electrical_network.json.
@@ -88,13 +79,10 @@ export default function HousePreviewSection() {
   const [flowPreset, setFlowPreset] = useState<string>('normal');
   const [loadedElectrical, setLoadedElectrical] =
     useState<LoadedElectricalNetwork | null>(null);
-  const [externalTest, setExternalTest] = useState<ExternalTest | null>(null);
-  const streamCounter = useRef(0);
 
   // Never reuse a previous user's electrical network during a model switch.
   const electricalNetwork =
     loadedElectrical?.user === activeUser ? loadedElectrical.network : null;
-  const activeExternal = externalTest?.session.network === electricalNetwork ? externalTest : null;
   const availablePresets = electricalNetwork?.simulationPresets ?? [];
   const selectedPresetId =
     availablePresets.find(preset => preset.id === flowPreset)?.id ??
@@ -102,9 +90,7 @@ export default function HousePreviewSection() {
 
   // The shared engine evaluates the loaded ModelPack's graph, not a fixture.
   const electricalFlow = useMemo(() => {
-    if (!isFocused || !electricalNetwork) return null;
-    if (activeExternal) return activeExternal.session;
-    if (!selectedPresetId) return null;
+    if (!isFocused || !electricalNetwork || !selectedPresetId) return null;
     const state = stateFromPreset(electricalNetwork, selectedPresetId);
     const snapshot = evaluateElectricalNetwork(electricalNetwork, state);
     return {
@@ -113,7 +99,7 @@ export default function HousePreviewSection() {
       ),
       activeConnections: snapshot.energizedConnectionIds.size,
     };
-  }, [isFocused, electricalNetwork, selectedPresetId, activeExternal]);
+  }, [isFocused, electricalNetwork, selectedPresetId]);
 
   const handleModelPackLoaded = ({
     modelId,
@@ -136,7 +122,6 @@ export default function HousePreviewSection() {
         JSON.parse(electricalNetworkJson),
         modelId,
       );
-      setExternalTest(null);
       setLoadedElectrical({user: activeUser, network});
       console.log(
         '[SWYTCHO_ENGINE] ModelPack loaded:',
@@ -159,7 +144,6 @@ export default function HousePreviewSection() {
     if (!isFocused) {
       setSelectedFloor(-1);
       setSelectedObject(null);
-      setExternalTest(null);
       setLoadedElectrical(null);
     }
   }, [isFocused]);
@@ -202,33 +186,8 @@ export default function HousePreviewSection() {
     setSelectedObject(null);
     setMode('front');
     setFlowPreset('normal');
-    setExternalTest(null);
     setLoadedElectrical(null);
     setActiveUser(user);
-  };
-
-  // This is a local transport simulator, NOT a connection to live meters.
-  const startExternalTest = () => {
-    if (!electricalNetwork) return;
-    const streamId = 'local-test-' + (++streamCounter.current);
-    setExternalTest({session: startElectricalSync(electricalNetwork, streamId), result: 'awaiting snapshot'});
-  };
-  const sendExternalTest = (kind: 'preset' | 'off' | 'replay' | 'wrong-model' | 'wrong-stream' | 'invalid', presetId?: string) => {
-    if (!electricalNetwork) return;
-    setExternalTest(previous => {
-      if (!previous || previous.session.network !== electricalNetwork) return previous;
-      const session = previous.session;
-      const preset = electricalNetwork.simulationPresets.find(p => p.id === presetId) ?? electricalNetwork.simulationPresets[0];
-      const result = applyElectricalUpdate(session, {
-        schemaVersion: 1,
-        modelId: kind === 'wrong-model' ? electricalNetwork.modelId + ':wrong' : electricalNetwork.modelId,
-        streamId: kind === 'wrong-stream' ? session.streamId + ':old' : session.streamId,
-        revision: kind === 'replay' ? session.revision : session.revision + 1,
-        availableSources: kind === 'invalid' ? [':unknown-source'] : kind === 'off' ? [] : preset?.availableSources ?? [],
-        closedSwitches: kind === 'off' ? [] : preset?.closedSwitches ?? [],
-      });
-      return {session: result.session, result: result.reason};
-    });
   };
 
   const handleFloorSelected = (floor: number) => {
@@ -287,51 +246,20 @@ export default function HousePreviewSection() {
                   key={preset.id}
                   accessibilityRole="button"
                   accessibilityLabel={label}
-                  accessibilityState={{selected: !activeExternal && selectedPresetId === preset.id}}
-                  onPress={() => {
-                    if (activeExternal) sendExternalTest('preset', preset.id);
-                    else setFlowPreset(preset.id);
-                  }}
+                  accessibilityState={{selected: selectedPresetId === preset.id}}
+                  onPress={() => setFlowPreset(preset.id)}
                   style={[
                     styles.flowPresetButton,
-                    !activeExternal && selectedPresetId === preset.id && styles.flowPresetSelected,
+                    selectedPresetId === preset.id && styles.flowPresetSelected,
                   ]}>
                   <Text style={styles.flowPresetText}>{label}</Text>
                 </Pressable>
               );
             })}
           </View>
-          <View style={styles.flowPresetRow}>
-            <Pressable accessibilityRole="button" onPress={startExternalTest} style={styles.flowPresetButton}>
-              <Text style={styles.flowPresetText}>NEW TEST STREAM</Text>
-            </Pressable>
-            {activeExternal ? (
-              <Pressable accessibilityRole="button" onPress={() => setExternalTest(null)} style={styles.flowPresetButton}>
-                <Text style={styles.flowPresetText}>EXIT STREAM TEST</Text>
-              </Pressable>
-            ) : null}
-          </View>
-          {activeExternal ? (
-            <>
-              <Text style={styles.flowDemoStatus}>
-                {`LOCAL STREAM TEST · ${activeExternal.session.status} · revision ${activeExternal.session.revision} · ${activeExternal.result}`}
-              </Text>
-              <View style={styles.flowPresetRow}>
-                {(['off', 'replay', 'wrong-model', 'wrong-stream', 'invalid'] as const).map(kind => (
-                  <Pressable key={kind} accessibilityRole="button" onPress={() => sendExternalTest(kind)} style={styles.flowPresetButton}>
-                    <Text style={styles.flowPresetText}>{kind.toUpperCase()}</Text>
-                  </Pressable>
-                ))}
-                <Pressable accessibilityRole="button" onPress={() => setExternalTest(previous => previous && ({session: disconnectElectricalSync(previous.session), result: 'transport disconnected'}))} style={styles.flowPresetButton}>
-                  <Text style={styles.flowPresetText}>DISCONNECT</Text>
-                </Pressable>
-              </View>
-              <Text style={styles.flowDemoStatus}>Tap a preset above to send a new full snapshot. Disconnected/awaiting means supply unknown.</Text>
-            </>
-          ) : null}
           <Text style={styles.flowDemoStatus}>
             {electricalFlow
-              ? `${electricalFlow.activeConnections} / ${electricalNetwork.connections.length} connections energized · ${activeExternal ? 'local snapshot test' : 'simulation only'}`
+              ? `${electricalFlow.activeConnections} / ${electricalNetwork.connections.length} connections energized · simulation only`
               : 'Electrical network loaded · no simulation presets declared'}
           </Text>
         </View>
