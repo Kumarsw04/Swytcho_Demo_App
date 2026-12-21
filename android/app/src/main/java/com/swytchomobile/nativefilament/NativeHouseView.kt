@@ -52,10 +52,33 @@ class NativeHouseView(
         private const val TAG = "SWYTCHONativeHouse"
         private const val MODEL_CENTER_Z = -4.0
         private const val BASE_DISTANCE = 5.0
+        private const val OVERVIEW_YAW_LIMIT = 45f
+        private const val OVERVIEW_PITCH_LIMIT = 25f
+        private const val OVERVIEW_PERIOD_SECONDS = 24.0
+        private const val OVERVIEW_IDLE_NANOS = 2_000_000_000L
         init { Utils.init() }
     }
 
-    private val cameraController = HouseCameraController()
+    private val cameraController = HouseCameraController().apply { setMode(HouseCameraMode.FRONT) }
+    // Keep the existing controller's original preset, not the last user's pose.
+    private val frontYaw = cameraController.pose.yawDegrees.toFloat()
+    private val frontElevation = cameraController.pose.elevationDegrees.toFloat().coerceIn(0f, 89f)
+    private val frontZoom = cameraController.pose.zoom.toFloat()
+    private data class OverviewPose(val yaw: Float, val elevation: Float, val zoom: Float)
+    private data class RenderedCamera(val yaw: Float, val elevation: Float, val distance: Double, val focusY: Double)
+    private val frontPose = OverviewPose(frontYaw, frontElevation, frontZoom)
+    private var overview = frontPose
+    private var renderedCamera: RenderedCamera? = null
+    private var overviewResetFrom: OverviewPose? = null
+    private var overviewResetElapsed = 0.0
+    private var overviewFrameNanos = 0L
+    private var overviewResumeAfter = 0L
+    private var overviewPhase = 0.0
+    private var lastCameraResetKey = 0
+    private var touchActive = false
+    private var pickEpoch = 0L
+    private var closingCameraFrom: RenderedCamera? = null
+    private var closingStartProgress = 0f
     private val choreographer = Choreographer.getInstance()
     // Do not remove child views while ViewGroup is dispatching detachment:
     // ModelViewer already destroys its Filament Engine on SurfaceView detach.
@@ -68,6 +91,12 @@ class NativeHouseView(
     private var modelPath: String? = null
     // Latest electrical-flow state received from the shared TypeScript engine.
     private var pendingFlowStatePayload: String? = null
+    private var activeElectricalModelId: String? = null
+    private var activeElectricalFlow: ElectricalFlowState? = null
+    // Parsed cable paths for the currently loaded ModelPack (not Filament entities).
+    private var activeCableRoutes: ElectricalCableRouteMap? = null
+    // Animates pre-authored cable phase meshes without rebuilding GLB geometry.
+    private val electricalRenderer = FilamentElectricalRenderer()
     private var modelRequestVersion = 0L
     private var queuedModel: UniversalModelPackLoader.LoadedPack? = null
     private var queuedModelVersion = -1L
@@ -89,37 +118,82 @@ class NativeHouseView(
         requestSelectedModel()
     }
 
-    /** Receives flow state through the React Native Codegen view prop. */
-
+    /**
+     * Receives electrical updates through the React Native Codegen view prop.
+     * Electrical calculations remain in shared TypeScript.
+     */
     fun setFlowStateJson(value: String?) {
         if (disposed || pendingFlowStatePayload == value) return
 
         pendingFlowStatePayload = value
+        refreshElectricalFlow()
+    }
 
-        if (value.isNullOrBlank()) {
+    /**
+     * Validates the electrical payload and accepts it only for the loaded ModelPack.
+     * Do not blank visible cables before applying every valid update.
+     */
+    private fun refreshElectricalFlow() {
+        val json = pendingFlowStatePayload
+
+        if (json.isNullOrBlank()) {
+            activeElectricalFlow = null
+            electricalRenderer.updateFlow(null)
             Log.i(TAG, "FLOW_BRIDGE: No electrical payload")
             return
         }
 
         try {
-            val payload = org.json.JSONObject(value)
-            val modelId = payload.optString("modelId")
-            val cables = payload.optJSONArray("cables")
-            val total = cables?.length() ?: 0
+            val state = FlowStateParser.parse(json)
+            val loadedModelId = activeElectricalModelId
 
-            val energized = (0 until total).count { index ->
-                cables?.optJSONObject(index)
-                    ?.optBoolean("energized", false) == true
+            if (loadedModelId == null ||
+                state.modelId != loadedModelId
+            ) {
+                activeElectricalFlow = null
+                electricalRenderer.updateFlow(null)
+                Log.i(
+                    TAG,
+                    "FLOW_BRIDGE: Waiting for model=${state.modelId}, " +
+                        "loaded=${loadedModelId ?: "none"}"
+                )
+                return
+            }
+
+            activeElectricalFlow = state
+            electricalRenderer.updateFlow(state)
+            activeCableRoutes?.let { routeMap ->
+                val missingRoutes = state.cables.keys - routeMap.routes.keys
+                if (missingRoutes.isNotEmpty()) {
+                    Log.w(
+                        TAG,
+                        "FLOW_ROUTES: ${missingRoutes.size} flow IDs have no cable path: " +
+                            missingRoutes.take(8).joinToString(", ")
+                    )
+                }
+            }
+
+            val energized = state.cables.values.count {
+                it.energized
             }
 
             Log.i(
                 TAG,
-                "FLOW_BRIDGE: model=$modelId energized=$energized/$total"
+                "FLOW_BRIDGE: Validated model=${state.modelId} " +
+                    "energized=$energized/${state.cables.size}"
             )
+
         } catch (error: Exception) {
-            Log.e(TAG, "FLOW_BRIDGE: Invalid electrical payload", error)
+            activeElectricalFlow = null
+            electricalRenderer.updateFlow(null)
+            Log.e(
+                TAG,
+                "FLOW_BRIDGE: Invalid electrical payload",
+                error
+            )
         }
     }
+
 
 
     private fun requestSelectedModel() {
@@ -165,6 +239,11 @@ class NativeHouseView(
         if (viewer.asset != null && viewer.progress < 0.999f) return
         queuedModel = null
         try {
+            // Clear the old electrical identity before unloading the old asset.
+            activeElectricalModelId = null
+            activeElectricalFlow = null
+            activeCableRoutes = null
+            electricalRenderer.release()
             // These instances reference the CURRENT asset. Restore and
             // release them while its renderable entities still exist.
             clearCurrentModelState()
@@ -173,9 +252,47 @@ class NativeHouseView(
             buffer.flip()
             // loadModelGlb performs destroyModel internally.
             viewer.loadModelGlb(buffer)
+            checkNotNull(viewer.asset) {
+                "Filament did not create an asset for ${pack.modelId}"
+            }
             viewer.transformToUnitCube()
             cacheModelNames()
             bindUniversalMetadata(bundle.metadata)
+            // Parse pack-specific electrical paths once. Do not create cable meshes
+            // until the anchors' coordinate space has been confirmed.
+            activeCableRoutes = pack.electricalNetworkJson?.let { networkJson ->
+                try {
+                    ElectricalCableRouteParser.parse(networkJson, pack.modelId)
+                } catch (error: Exception) {
+                    Log.e(TAG, "FLOW_ROUTES: Invalid cable routes for ${pack.modelId}", error)
+                    null
+                }
+            }
+            activeCableRoutes?.let { routeMap ->
+                val missingNodeNames = routeMap.anchors.values
+                    .map { it.gltfNodeName }
+                    .distinct()
+                    .filter { viewer.asset?.getFirstEntityByName(it) == 0 }
+                Log.i(
+                    TAG,
+                    "FLOW_ROUTES: model=${pack.modelId} " +
+                        "connections=${routeMap.routes.size} " +
+                        "segments=${routeMap.segmentCount} " +
+                        "unmatchedGLBAnchorNodes=${missingNodeNames.size}"
+                )
+                if (missingNodeNames.isNotEmpty()) {
+                    Log.w(
+                        TAG,
+                        "FLOW_ROUTES: Unmatched GLB anchor names: " +
+                            missingNodeNames.take(8).joinToString(", ")
+                    )
+                }
+            }
+            // Bind pre-authored phase meshes to the validated network connection IDs.
+            electricalRenderer.bind(viewer, pack.modelId, activeCableRoutes)
+            // Associate electrical state with the newly loaded ModelPack.
+            activeElectricalModelId = pack.modelId
+            refreshElectricalFlow()
             // The old G+3 demos are not generic ModelPack capabilities.
             // Do not install demo-specific effects on uploaded user houses.
             applyCamera()
@@ -184,6 +301,11 @@ class NativeHouseView(
             createSelectionBadge()
             createFloorSelector()
             setBadgeText("Loaded ${pack.modelId} · select a floor or equipment")
+            // Codegen may have supplied selectedFloor before GLB geometry was ready.
+            pendingSelectedFloor?.let { requested ->
+                pendingSelectedFloor = null
+                setSelectedFloor(requested)
+            }
             Log.i(TAG, "ModelPack loaded into Filament: ${pack.modelId}")
             emitModelPackLoaded(
                 pack.modelId,
@@ -196,6 +318,7 @@ class NativeHouseView(
 
     // ModelPack bytes and V2 metadata are read together by UniversalModelPackLoader.
     private var selectedFloor = -1
+    private var pendingSelectedFloor: Int? = null
     private val renderableNames = mutableMapOf<Int, String>()
     private var selectionBadge: TextView? = null
 
@@ -322,7 +445,7 @@ class NativeHouseView(
             if (!floor.geometryReady) continue
             val groupEntity = asset.getFirstEntityByName(floor.groupName)
             if (groupEntity == 0) {
-                Log.w(TAG, "Floor group not found in GLB: \${floor.groupName}")
+                Log.w(TAG, "Floor group not found in GLB: ${floor.groupName}")
                 continue
             }
             val instance = tm.getInstance(groupEntity)
@@ -344,8 +467,8 @@ class NativeHouseView(
             var floor: ActiveFloor? = null
             var equipment: UniversalEquipment? = null
             var isRoof = false
-            repeat(64) {
-                if (entity == 0) return@repeat
+            for (depth in 0 until 64) {
+                if (entity == 0) break
                 if (equipment == null) equipment = equipmentRoots[entity]
                 if (floor == null) floor = activeFloors.firstOrNull { it.groupEntity == entity }
                 if (entity in roofGroupIds) isRoof = true
@@ -358,15 +481,15 @@ class NativeHouseView(
                 equipment != null -> AssetPick(equipment!!.label, equipment!!.category,
                     equipment!!.assetKey)
                 floor != null -> AssetPick(floor!!.meta.label, "floor",
-                    floor!!.meta.let { "floor:\${it.id}" }, floor!!.meta.ordinal)
+                    floor!!.meta.let { "floor:${it.id}" }, floor!!.meta.ordinal)
                 else -> null
             }
             if (selection != null) universalPicks[meshEntity] = selection
         }
-        Log.i(TAG, "Universal ModelPack: \${meta.modelId}: mapped " +
-            "\${activeFloors.size}/\${meta.floors.size} floors, " +
-            "\${universalPicks.size} selectable renderables, " +
-            "\${equipmentRoots.size} equipment roots")
+        Log.i(TAG, "Universal ModelPack: ${meta.modelId}: mapped " +
+            "${activeFloors.size}/${meta.floors.size} floors, " +
+            "${universalPicks.size} selectable renderables, " +
+            "${equipmentRoots.size} equipment roots")
     }
 
     private fun createFloorSelector() {
@@ -388,7 +511,7 @@ class NativeHouseView(
                 textSize = 11f
                 setPadding(14, 10, 14, 10)
                 setOnClickListener {
-                    setSelectedFloor(floorOrdinal)
+                    if (floorOrdinal == -1) returnToOverview() else setSelectedFloor(floorOrdinal)
                     emitFloorSelected(floorOrdinal)
                     if (floorOrdinal == -1) emitObjectSelected(
                         PickedObject("", "none"), "", isCleared = true)
@@ -398,22 +521,31 @@ class NativeHouseView(
             strip.addView(button)
         }
         action("ALL", -1)
-        for (floor in activeFloors) action(floor.meta.label, floor.meta.ordinal)
+        for (floor in activeFloors.sortedBy { it.meta.ordinal }) {
+            action(floor.meta.label, floor.meta.ordinal)
+        }
         scroll.addView(strip)
         addView(scroll, LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT,
             Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
         universalFloorBar = scroll
     }
 
-    private fun selectedFloorBandHeight(index: Int): Float {
+    private fun selectedFloorBandHeight(ordinal: Int): Float {
         val floors = universalMetadata?.floors ?: return 1f
-        val floor = floors.getOrNull(index) ?: return 1f
-        val lower = floor.minY ?: if (index > 0) floors[index - 1].maxY else null
+        val floor = floors.firstOrNull { it.ordinal == ordinal } ?: return 1f
+        val predecessor = floors.filter { it.ordinal < ordinal }
+            .maxByOrNull { it.ordinal }
+        val lower = floor.minY ?: predecessor?.maxY
         val upper = floor.maxY
         val height = if (lower != null && upper != null) (upper - lower).toFloat() else 0f
         if (height > 0.0001f) return height
-        val range = floors.mapNotNull { it.maxY }
-        if (range.size > 1) return ((range.last() - range.first()) / range.size).toFloat()
+
+        val upperBounds = floors.sortedBy { it.ordinal }.mapNotNull { it.maxY }
+        if (upperBounds.size > 1) {
+            val average = (upperBounds.last() - upperBounds.first()) /
+                (upperBounds.size - 1)
+            if (average > 0.0001) return average.toFloat()
+        }
         return 1f
     }
 
@@ -421,6 +553,8 @@ class NativeHouseView(
         val viewer = modelViewer ?: return
         val selected = activeFloors.firstOrNull { it.meta.ordinal == floor } ?: return
         if (cutawayFloor != -1) resetCutaway()
+        overviewResetFrom = null
+        pauseOverviewOrbit()
         cutawayFloor = floor
         cutawayTarget = 1f
         previousCutawayFrame = 0L
@@ -465,12 +599,18 @@ class NativeHouseView(
                 (2.0 * (mid - box.center[1]) / extent).coerceIn(-1.0, 1.0)
                 else 0.0
         } else cutawayFocusY = 0.0
-        setBadgeText("Opening \${selected.meta.label}…")
+        setBadgeText("Opening ${selected.meta.label}…")
         startRendering()
     }
 
     private fun closeFloorExploration() {
-        if (cutawayFloor == -1) return
+        if (cutawayFloor == -1 || cutawayTarget == 0f) return
+        // Even a Back press during opening must start from the rendered pose.
+        closingCameraFrom = renderedCamera
+        closingStartProgress = cutawayProgress
+        cameraController.setMode(HouseCameraMode.FRONT)
+        overview = frontPose
+        pauseOverviewOrbit()
         cutawayTarget = 0f
         previousCutawayFrame = 0L
         setBadgeText("Restoring full building…")
@@ -492,6 +632,8 @@ class NativeHouseView(
         }
         risingGroups.clear()
         hiddenRenderables.clear()
+        closingCameraFrom = null
+        closingStartProgress = 0f
         cutawayFloor = -1
         cutawayTarget = 0f
         cutawayProgress = 0f
@@ -538,34 +680,39 @@ class NativeHouseView(
         }
         applyCutawayCamera(eased)
         if (cutawayTarget == 1f && cutawayProgress >= 1f) {
-            val label = universalMetadata?.floors?.getOrNull(cutawayFloor)?.label ?: "Floor"
+            val label = universalMetadata?.floors
+                ?.firstOrNull { it.ordinal == cutawayFloor }
+                ?.label ?: "Floor"
             setBadgeText("$label · top view · ALL to close")
         }
         if (cutawayTarget == 0f && cutawayProgress <= 0f) {
             resetCutaway()
             applyCamera()
+            pauseOverviewOrbit()
             setBadgeText("Complete building restored")
         }
     }
 
     private fun applyCutawayCamera(progress: Float) {
-        val viewer = modelViewer ?: return
-        val pose = cameraController.pose
-        val yaw = Math.toRadians((pose.yawDegrees * (1f - progress) +
-            inspectYaw * progress).toDouble())
-        val elevation = Math.toRadians((pose.elevationDegrees * (1f - progress) +
-            inspectElevation * progress).toDouble())
-        val distance = (BASE_DISTANCE / pose.zoom.toDouble()) * (1.0 - progress) +
-            (2.8 / inspectZoom.toDouble()) * progress
-        val focusY = cutawayFocusY * progress
-        val horizontal = distance * cos(elevation)
-        viewer.camera.lookAt(
-            horizontal * sin(yaw),
-            focusY + distance * sin(elevation),
-            MODEL_CENTER_Z - horizontal * cos(yaw),
-            0.0, focusY, MODEL_CENTER_Z,
-            0.0, 1.0, 0.0
-        )
+        val closing = closingCameraFrom
+        if (cutawayTarget == 0f && closing != null) {
+            val t = if (closingStartProgress > 0f)
+                smoothStep(1f - cutawayProgress / closingStartProgress) else 1f
+            applyRenderedCamera(RenderedCamera(
+                closing.yaw + (frontYaw - closing.yaw) * t,
+                closing.elevation + (frontElevation - closing.elevation) * t,
+                closing.distance + (BASE_DISTANCE / frontZoom.toDouble() - closing.distance) * t,
+                closing.focusY * (1.0 - t)
+            ))
+            return
+        }
+        applyRenderedCamera(RenderedCamera(
+            overview.yaw * (1f - progress) + inspectYaw * progress,
+            overview.elevation * (1f - progress) + inspectElevation * progress,
+            (BASE_DISTANCE / overview.zoom.toDouble()) * (1.0 - progress) +
+                (2.8 / inspectZoom.toDouble()) * progress,
+            cutawayFocusY * progress
+        ))
     }
 
     private var pressedX = 0f
@@ -589,26 +736,74 @@ class NativeHouseView(
     }
 
     fun setCameraMode(value: String?) {
-        if (cutawayFloor != -1) return // defer preset changes until the floor closes
+        if (cutawayFloor != -1) return // floor inspection owns the camera
         val next = if (value == "top") HouseCameraMode.TOP else HouseCameraMode.FRONT
         if (cameraController.mode != next) {
             cameraController.setMode(next)
+            // Back sets front and the reset key in the same React commit. The
+            // reset key animates from the camera currently on screen.
+            if (next == HouseCameraMode.FRONT) beginOverviewReset()
+            else {
+                overviewResetFrom = null
+                val pose = cameraController.pose
+                overview = OverviewPose(pose.yawDegrees.toFloat(),
+                    pose.elevationDegrees.toFloat().coerceIn(0f, 89f), pose.zoom.toFloat())
+                applyCamera()
+            }
             resetTouch()
-            applyCamera()
+            pauseOverviewOrbit()
         }
     }
 
-    /** Existing RN selectedFloor prop still works (0-based ordinal). */
+    fun setCameraResetKey(key: Int) {
+        if (disposed || lastCameraResetKey == key) return
+        lastCameraResetKey = key
+        returnToOverview()
+    }
+
+    private fun returnToOverview() {
+        selectedFloor = -1
+        pendingSelectedFloor = null
+        ++pickEpoch
+        clearHighlight()
+        if (cutawayFloor != -1) closeFloorExploration()
+        else beginOverviewReset()
+    }
+
+    private fun beginOverviewReset() {
+        cameraController.setMode(HouseCameraMode.FRONT)
+        if (overviewResetFrom == null) {
+            overviewResetFrom = overview
+            overviewResetElapsed = 0.0
+        }
+        if (modelViewer?.asset == null) {
+            overview = frontPose
+            overviewResetFrom = null
+        }
+        pauseOverviewOrbit()
+    }
+
+    /** Existing RN selectedFloor prop uses the ModelPack's floor ordinal. */
     fun setSelectedFloor(floor: Int) {
+        if (disposed) return
+        // The selectedFloor prop can arrive before any ModelPack finishes loading.
+        if (floor >= 0 && activeFloors.isEmpty()) {
+            pendingSelectedFloor = floor
+            return
+        }
+        pendingSelectedFloor = null
         val next = if (floor == -1) -1 else
             activeFloors.firstOrNull { it.meta.ordinal == floor }?.meta?.ordinal ?: return
         if (selectedFloor == next &&
             ((next == -1 && cutawayTarget == 0f) ||
             (next >= 0 && cutawayTarget == 1f))) return
-        selectedFloor = next
-        clearHighlight()
-        if (next == -1) closeFloorExploration()
-        else beginFloorExploration(next)
+        if (next == -1) {
+            returnToOverview()
+        } else {
+            selectedFloor = next
+            clearHighlight()
+            beginFloorExploration(next)
+        }
     }
 
     /** Restores original glTF material bindings BEFORE disposing temporary instances. */
@@ -671,8 +866,7 @@ class NativeHouseView(
         var highlighted = 0
         for ((entity, name) in renderableNames) {
             if (!matchesSelection(name, picked, exactName) ||
-                name.contains("__pulse_") ||
-                name.startsWith("floor_2_light_room_")) continue
+                name.contains("__pulse_")) continue
             val instance = renderables.getInstance(entity)
             if (instance == 0) continue
             for (primitive in 0 until renderables.getPrimitiveCount(instance)) {
@@ -822,13 +1016,14 @@ private inner class ModelPackLoadedEvent(
         val viewer = modelViewer ?: return
         if (viewer.asset == null || queuedModel != null) return
         val requestedVersion = modelRequestVersion
+        val requestedPick = ++pickEpoch
         val handler = surface.handler ?: return
         if (surface.width < 1 || surface.height < 1) return
         val px = x.toInt().coerceIn(0, surface.width - 1)
         val py = (surface.height - 1 - y.toInt()).coerceIn(0, surface.height - 1)
         viewer.view.pick(px, py, handler) { hit ->
             if (disposed || modelViewer !== viewer || !isAttachedToWindow ||
-                requestedVersion != modelRequestVersion) return@pick
+                requestedVersion != modelRequestVersion || requestedPick != pickEpoch) return@pick
             val selection = universalPicks[hit.renderable] ?: return@pick
             val name = renderableNames[hit.renderable] ?: selection.label
             if (selection.floorOrdinal != null) {
@@ -838,12 +1033,14 @@ private inner class ModelPackLoadedEvent(
                 emitObjectSelected(
                     PickedObject(selection.label, "floor", selection.floorOrdinal),
                     name, assetKeyOverride = selection.assetKey)
-            } else if (selection.category in listOf("solar", "ev", "dg", "pump")) {
+            } else {
+                // All categories explicitly declared by the active ModelPack
+                // are selectable; do not hardcode the original demo equipment.
                 val picked = PickedObject(selection.label, selection.category)
                 if (cutawayFloor == -1 || hit.renderable !in hiddenRenderables) {
                     // Exact mesh highlight; no old house-specific name matching.
                     highlightMeshes(PickedObject(selection.label, "object"), name)
-                    setBadgeText("\${selection.label} · visual-only equipment")
+                    setBadgeText("${selection.label} · visual-only equipment")
                     emitObjectSelected(picked, name, assetKeyOverride = selection.assetKey)
                 }
             }
@@ -885,12 +1082,23 @@ private inner class ModelPackLoadedEvent(
     }
 
     private fun clearCurrentModelState() {
+        activeCableRoutes = null
         // Restore original materials and transforms before unloading.
         clearHighlight()
         resetCutaway()
 
-        // Reset floor-transition animation on model replacement.
+        // Reset camera animation on model replacement, retaining the explicit mode.
         previousCutawayFrame = 0L
+        ++pickEpoch
+        overviewResetFrom = null
+        renderedCamera = null
+        if (cameraController.mode == HouseCameraMode.FRONT) overview = frontPose
+        else {
+            val pose = cameraController.pose
+            overview = OverviewPose(pose.yawDegrees.toFloat(),
+                pose.elevationDegrees.toFloat().coerceIn(0f, 89f), pose.zoom.toFloat())
+        }
+        pauseOverviewOrbit()
 
         // Clear model-specific identity and selection state.
         universalFloorBar?.let { removeView(it) }
@@ -923,6 +1131,7 @@ private inner class ModelPackLoadedEvent(
                 stopRendering()
                 clearHighlight()
                 resetCutaway()
+                electricalRenderer.release()
                 releaseExtras()
             }
         })
@@ -995,19 +1204,70 @@ private inner class ModelPackLoadedEvent(
     }
 
     private fun applyCamera() {
+        applyRenderedCamera(RenderedCamera(overview.yaw, overview.elevation,
+            BASE_DISTANCE / overview.zoom.toDouble(), 0.0))
+    }
+
+    private fun applyRenderedCamera(pose: RenderedCamera) {
         val viewer = modelViewer ?: return
-        val pose = cameraController.pose
-        val yaw = Math.toRadians(pose.yawDegrees.toDouble())
-        val elevation = Math.toRadians(pose.elevationDegrees.toDouble())
-        val distance = BASE_DISTANCE / pose.zoom.toDouble()
-        val horizontal = distance * cos(elevation)
+        renderedCamera = pose
+        val yaw = Math.toRadians(pose.yaw.toDouble())
+        val elevation = Math.toRadians(pose.elevation.toDouble())
+        val horizontal = pose.distance * cos(elevation)
         viewer.camera.lookAt(
             horizontal * sin(yaw),
-            distance * sin(elevation),
+            pose.focusY + pose.distance * sin(elevation),
             MODEL_CENTER_Z - horizontal * cos(yaw),
-            0.0, 0.0, MODEL_CENTER_Z,
+            0.0, pose.focusY, MODEL_CENTER_Z,
             0.0, 1.0, 0.0
         )
+    }
+
+    private fun pauseOverviewOrbit() {
+        overviewFrameNanos = 0L
+        overviewResumeAfter = System.nanoTime() + OVERVIEW_IDLE_NANOS
+    }
+
+    private fun advanceOverviewCamera(frameTimeNanos: Long) {
+        if (cutawayFloor != -1 || activeElectricalModelId == null || modelViewer?.asset == null) return
+        val resetFrom = overviewResetFrom
+        if (resetFrom != null) {
+            if (overviewFrameNanos != 0L) {
+                overviewResetElapsed += ((frameTimeNanos - overviewFrameNanos) / 1_000_000_000.0)
+                    .coerceIn(0.0, 0.05)
+            }
+            overviewFrameNanos = frameTimeNanos
+            val t = smoothStep((overviewResetElapsed / 0.45).toFloat())
+            overview = OverviewPose(
+                resetFrom.yaw + (frontYaw - resetFrom.yaw) * t,
+                resetFrom.elevation + (frontElevation - resetFrom.elevation) * t,
+                resetFrom.zoom + (frontZoom - resetFrom.zoom) * t
+            )
+            if (t >= 1f) {
+                overview = frontPose
+                overviewResetFrom = null
+                pauseOverviewOrbit()
+            }
+            applyCamera()
+            return
+        }
+        if (cameraController.mode != HouseCameraMode.FRONT) return
+        if (touchActive) {
+            pauseOverviewOrbit()
+            return
+        }
+        if (frameTimeNanos < overviewResumeAfter) return
+        if (overviewFrameNanos == 0L) {
+            overviewPhase = kotlin.math.asin(((overview.yaw - frontYaw) /
+                OVERVIEW_YAW_LIMIT).toDouble().coerceIn(-1.0, 1.0))
+            overviewFrameNanos = frameTimeNanos
+            return
+        }
+        val dt = ((frameTimeNanos - overviewFrameNanos) / 1_000_000_000.0).coerceIn(0.0, 0.05)
+        overviewFrameNanos = frameTimeNanos
+        overviewPhase = (overviewPhase + dt * 2.0 * Math.PI / OVERVIEW_PERIOD_SECONDS) % (2.0 * Math.PI)
+        overview = overview.copy(yaw = frontYaw + (OVERVIEW_YAW_LIMIT * sin(overviewPhase)).toFloat())
+        applyCamera()
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -1015,11 +1275,13 @@ private inner class ModelPackLoadedEvent(
         surface.setOnTouchListener { view, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    touchActive = true
+                    pauseOverviewOrbit()
                     view.parent?.requestDisallowInterceptTouchEvent(true)
                     pressedX = event.x
                     pressedY = event.y
                     pressedAt = event.eventTime
-                    canTap = true
+                    canTap = overviewResetFrom == null && (cutawayFloor == -1 || cutawayProgress >= 1f && cutawayTarget == 1f)
                     lastX = event.x
                     lastY = event.y
                     lastPinchDistance = 0f
@@ -1031,6 +1293,8 @@ private inner class ModelPackLoadedEvent(
                     lastPinchDistance = pointerDistance(event)
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    pauseOverviewOrbit()
+                    if (overviewResetFrom != null) return@setOnTouchListener true
                     if (kotlin.math.abs(event.x - pressedX) > touchSlop ||
                         kotlin.math.abs(event.y - pressedY) > touchSlop) {
                         canTap = false
@@ -1040,14 +1304,18 @@ private inner class ModelPackLoadedEvent(
                         val distance = pointerDistance(event)
                         if (lastPinchDistance > 0f && distance > 0f) {
                             if (cutawayFloor != -1) {
-                                if (cutawayProgress >= 1f) {
+                                if (cutawayProgress >= 1f && cutawayTarget == 1f) {
                                     inspectZoom = (inspectZoom * distance / lastPinchDistance)
                                         .coerceIn(0.75f, 1.6f)
                                     applyCutawayCamera(1f)
                                 }
                             } else {
-                                cameraController.pinch(distance / lastPinchDistance)
-                                applyCamera()
+                                val scale = distance / lastPinchDistance
+                                if (scale.isFinite() && scale > 0f) {
+                                    overview = overview.copy(zoom = (overview.zoom * scale)
+                                        .coerceIn(frontZoom * 0.65f, frontZoom * 2.5f))
+                                    applyCamera()
+                                }
                             }
                         }
                         lastPinchDistance = distance
@@ -1059,7 +1327,7 @@ private inner class ModelPackLoadedEvent(
                             val dy = event.y - lastY
                             if (dx != 0f || dy != 0f) {
                                 if (cutawayFloor != -1) {
-                                    if (cutawayProgress >= 1f) {
+                                    if (cutawayProgress >= 1f && cutawayTarget == 1f) {
                                         inspectYaw = (inspectYaw + dx / view.width * 100f)
                                             .coerceIn(-60f, 60f)
                                         inspectElevation = (inspectElevation - dy / view.height * 65f)
@@ -1067,8 +1335,16 @@ private inner class ModelPackLoadedEvent(
                                         applyCutawayCamera(1f)
                                     }
                                 } else {
-                                    cameraController.dragHorizontally(dx, view.width.toFloat())
-                                    cameraController.dragVertically(dy, view.height.toFloat())
+                                    val width = view.width.toFloat().coerceAtLeast(1f)
+                                    val height = view.height.toFloat().coerceAtLeast(1f)
+                                    val maxElevation = if (cameraController.mode == HouseCameraMode.TOP)
+                                        89f else (frontElevation + OVERVIEW_PITCH_LIMIT).coerceAtMost(89f)
+                                    overview = overview.copy(
+                                        yaw = (overview.yaw + dx / width * 180f)
+                                            .coerceIn(frontYaw - OVERVIEW_YAW_LIMIT, frontYaw + OVERVIEW_YAW_LIMIT),
+                                        elevation = (overview.elevation - dy / height * 90f)
+                                            .coerceIn(frontElevation.coerceAtMost(maxElevation), maxElevation)
+                                    )
                                     applyCamera()
                                 }
                             }
@@ -1078,14 +1354,23 @@ private inner class ModelPackLoadedEvent(
                     }
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (canTap && event.eventTime - pressedAt < 450) {
+                    touchActive = false
+                    pauseOverviewOrbit()
+                    view.parent?.requestDisallowInterceptTouchEvent(false)
+                    if (canTap && overviewResetFrom == null && event.eventTime - pressedAt < 450) {
                         pickObject(surface, event.x, event.y)
                     }
                     resetTouch()
                     canTap = false
                 }
-                MotionEvent.ACTION_POINTER_UP,
+                MotionEvent.ACTION_POINTER_UP -> {
+                    canTap = false
+                    resetTouch()
+                }
                 MotionEvent.ACTION_CANCEL -> {
+                    touchActive = false
+                    pauseOverviewOrbit()
+                    view.parent?.requestDisallowInterceptTouchEvent(false)
                     canTap = false
                     resetTouch()
                 }
@@ -1117,18 +1402,29 @@ private inner class ModelPackLoadedEvent(
     private fun stopRendering() {
         running = false
         choreographer.removeFrameCallback(this)
+        electricalRenderer.pause()
+        touchActive = false
+        pauseOverviewOrbit()
     }
 
     override fun doFrame(frameTimeNanos: Long) {
         if (!running) return
         applyQueuedModelIfReady()
         updateCutaway(frameTimeNanos)
+        advanceOverviewCamera(frameTimeNanos)
         modelViewer?.render(frameTimeNanos)
+        // ModelViewer adds GLB renderables asynchronously while drawing. Sync visibility
+        // AFTER rendering so phase meshes can be toggled on the following frame.
+        electricalRenderer.tick(
+            frameTimeNanos,
+            if (aboveHidden) hiddenRenderables else emptySet()
+        )
         if (running) choreographer.postFrameCallback(this)
     }
 
     override fun onHostResume() {
         hostActive = true
+        pauseOverviewOrbit()
         startRendering()
     }
 
@@ -1185,6 +1481,16 @@ private inner class ModelPackLoadedEvent(
 
     /** Pure Kotlin-reference cleanup; no Filament Engine calls here. */
     private fun forgetDetachedViewer() {
+        // The old GLB/engine no longer exists. Preserve only the latest JSON
+        // so it can be revalidated when the ModelPack is loaded on reattach.
+        activeElectricalModelId = null
+        activeElectricalFlow = null
+        activeCableRoutes = null
+        electricalRenderer.release()
+        if (selectedFloor >= 0 && pendingSelectedFloor == null) {
+            pendingSelectedFloor = selectedFloor
+        }
+        selectedFloor = -1
         modelViewer = null
         surfaceView = null
         renderableNames.clear()

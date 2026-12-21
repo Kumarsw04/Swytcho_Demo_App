@@ -24,6 +24,7 @@ export type HouseModelPackLoaded = {
 type Props = {
   cameraMode?: 'front' | 'top';
   selectedFloor?: number;
+  cameraResetKey?: number;
   modelPath?: string;
   flowStateJson?: string;
 
@@ -44,6 +45,7 @@ type Props = {
 export default function NativeHouseRenderer({
   cameraMode = 'front',
   selectedFloor = -1,
+  cameraResetKey = 0,
   modelPath,
   flowStateJson,
   onFloorSelected,
@@ -56,6 +58,7 @@ export default function NativeHouseRenderer({
       style={style}
       cameraMode={cameraMode}
       selectedFloor={selectedFloor as CodegenTypes.Int32}
+      cameraResetKey={cameraResetKey as CodegenTypes.Int32}
       modelPath={modelPath}
       flowStateJson={flowStateJson}
 

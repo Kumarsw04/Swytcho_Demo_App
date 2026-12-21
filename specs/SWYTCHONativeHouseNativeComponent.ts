@@ -16,6 +16,8 @@ type ObjectSelectedEvent = Readonly<{
 export interface NativeProps extends ViewProps {
   cameraMode?: string;
   selectedFloor?: CodegenTypes.Int32;
+  // Increment to restore the canonical overview without reloading the model.
+  cameraResetKey?: CodegenTypes.Int32;
   flowStateJson?: string;
 
   // Absolute local path to an extracted GLB file.

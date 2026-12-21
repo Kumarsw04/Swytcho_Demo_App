@@ -1,4 +1,4 @@
-import React, {useEffect, useMemo, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useState} from 'react';
 import {useIsFocused} from '@react-navigation/native';
 import {
   BackHandler,
@@ -74,6 +74,7 @@ export default function HousePreviewSection() {
   const [activeUser, setActiveUser] = useState<TestUserId>('user1');
   const [mode, setMode] = useState<CameraMode>('front');
   const [selectedFloor, setSelectedFloor] = useState(-1);
+  const [cameraResetKey, setCameraResetKey] = useState(0);
   const [selectedObject, setSelectedObject] =
     useState<HouseObjectSelection | null>(null);
   const [flowPreset, setFlowPreset] = useState<string>('normal');
@@ -152,29 +153,24 @@ export default function HousePreviewSection() {
   const selectedModelPackUrl = getModelPackUrl(activeUser);
   const modelFileName = selectedModelPackUrl.split('/').pop() ?? '';
 
-  const closeFloor = () => {
+  const closeFloor = useCallback(() => {
     setSelectedFloor(-1);
     setSelectedObject(null);
-  };
+    setMode('front');
+    // Also reset if an overview equipment is selected (floor is already -1).
+    setCameraResetKey(previous => (previous + 1) % 2147483647);
+  }, []);
 
-  // Only consume Android Back while a floor is open.
-  // The changed prop tells Kotlin to restore the building.
+  // Consume Android Back only while inspecting a floor or equipment.
+  const canReturnToBuilding = isFloorOpen || selectedObject !== null;
   useEffect(() => {
-    if (!isFloorOpen) {
-      return;
-    }
-
-    const subscription = BackHandler.addEventListener(
-      'hardwareBackPress',
-      () => {
-        setSelectedFloor(-1);
-        setSelectedObject(null);
-        return true;
-      },
-    );
-
+    if (!isFocused || !canReturnToBuilding) return;
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      closeFloor();
+      return true;
+    });
     return () => subscription.remove();
-  }, [isFloorOpen]);
+  }, [isFocused, canReturnToBuilding, closeFloor]);
 
   const changeUser = (user: TestUserId) => {
     if (user === activeUser) {
@@ -193,6 +189,7 @@ export default function HousePreviewSection() {
   const handleFloorSelected = (floor: number) => {
     setSelectedFloor(floor);
     setSelectedObject(null);
+    if (floor < 0) setMode('front');
   };
 
   const handleObjectSelected = (selection: HouseObjectSelection) => {
@@ -283,7 +280,7 @@ export default function HousePreviewSection() {
                 disabled: isFloorOpen,
               }}
               disabled={isFloorOpen}
-              onPress={() => setMode(value)}
+              onPress={() => value === 'front' ? closeFloor() : setMode(value)}
               style={[
                 styles.action,
                 mode === value && styles.activeAction,
@@ -306,6 +303,7 @@ export default function HousePreviewSection() {
             style={styles.viewer}
             cameraMode={mode}
             selectedFloor={selectedFloor}
+            cameraResetKey={cameraResetKey}
             onFloorSelected={handleFloorSelected}
             onObjectSelected={handleObjectSelected}
             onModelPackLoaded={handleModelPackLoaded}
@@ -313,15 +311,15 @@ export default function HousePreviewSection() {
         ) : null}
       </View>
 
-      {/* Close floor outside SurfaceView to avoid overlay composition problems. */}
-      {isFloorOpen ? (
+      {/* Reset the native camera without remounting the viewer. */}
+      {canReturnToBuilding ? (
         <View style={styles.floorOpenRow}>
           <Text style={styles.floorOpenText}>
-            Floor {selectedFloor} selected
+            {isFloorOpen ? `Floor ${selectedFloor} selected` : 'Equipment selected'}
           </Text>
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="Close floor and show whole building"
+            accessibilityLabel="Return to original building view"
             onPress={closeFloor}
             style={styles.closeFloorButton}>
             <Text style={styles.closeFloorText}>Back to building</Text>

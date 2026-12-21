@@ -59,6 +59,11 @@ using namespace facebook::react;
 // stage without recompiling (when the simulator provider supports arguments).
 static constexpr int kSWYTCHODiagnosticStage = 3;
 static constexpr unsigned int kSWYTCHOWarmupFrames = 12;
+// V18: front-facing, bounded overview sweep; never animate floor inspection.
+static constexpr double kSWYTCHOOverviewYawLimit = 0.7853981633974483; // 45 degrees
+static constexpr double kSWYTCHOOverviewPitchLimit = 0.4363323129985824; // 25 degrees
+static constexpr double kSWYTCHOOverviewPeriod = 24.0;
+static constexpr double kSWYTCHOOverviewIdleDelay = 2.0;
 
 // Floor ordinals match config.json selectableFloors array indices (Android).
 // Store entity handles, never transient TransformManager instances across frames.
@@ -282,6 +287,8 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
 - (void)emitLoadedModelPack;
 - (void)applyModelCamera;
 - (void)resetModelOrbit;
+- (void)pauseOverviewOrbit;
+- (void)advanceOverviewOrbit;
 - (void)installModelGestures:(UIView *)surface;
 - (void)handleModelPan:(UIPanGestureRecognizer *)gesture;
 - (void)handleModelPinch:(UIPinchGestureRecognizer *)gesture;
@@ -318,6 +325,10 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   double _orbitYaw;
   double _orbitPitch;
   double _zoomFactor;
+  int32_t _cameraResetKey;
+  CFTimeInterval _overviewOrbitLastFrame;
+  CFTimeInterval _overviewOrbitResumeAfter;
+  double _overviewOrbitPhase;
 
   filament::Engine *_engine;
   filament::SwapChain *_swapChain;
@@ -678,6 +689,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
 - (void)handleApplicationActivity:(NSNotification *)notification {
   // UIKit delivers these application lifecycle notifications on the main thread.
   _applicationActive = [notification.name isEqualToString:UIApplicationDidBecomeActiveNotification];
+  [self pauseOverviewOrbit];
   [self updateRenderingState];
 }
 
@@ -732,6 +744,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   }
   if (!ready) {
     _lastCableFrame = 0;
+    [self pauseOverviewOrbit];
     [self resetPerformanceWindow];
   }
   _metalView.paused = !ready;
@@ -809,6 +822,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
       );
 
       _modelInScene = true;
+      [self pauseOverviewOrbit];
       // Apply the current payload before the first visible model frame.
       [self updateElectricalFlow];
       [self createFloorSelector];
@@ -824,6 +838,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
 
 
   [self advanceFloorCamera];
+  [self advanceOverviewOrbit];
   [self advanceElectricalAnimation];
 
   if (!_firstFrameAttemptLogged) {
@@ -1018,6 +1033,8 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   _modelCenterY = center.y;
   _modelCenterZ = center.z;
   _modelCameraDistance = distance;
+  // Immutable default framing for this asset, independent of previous gestures.
+  _overviewPose = {center.x, center.y, center.z, distance, 0.0, 0.0, 1.0};
   [self resetModelOrbit];
   [self applyModelCamera];
   [self updateViewportForSize:[self renderDrawableSize]];
@@ -1035,6 +1052,41 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   _orbitYaw = 0.0;
   _orbitPitch = _cameraMode == "top" ? 1.5707963267948966 : 0.0;
   _zoomFactor = 1.0;
+  [self pauseOverviewOrbit];
+}
+
+- (void)pauseOverviewOrbit {
+  _overviewOrbitLastFrame = 0;
+  _overviewOrbitResumeAfter = CACurrentMediaTime() + kSWYTCHOOverviewIdleDelay;
+}
+
+- (void)advanceOverviewOrbit {
+  if (!_modelInScene || !_camera || _openFloor >= 0 || _floorCameraAnimating ||
+      _cameraMode == "top") return;
+  const auto active = [](UIGestureRecognizer *gesture) {
+    return gesture.state == UIGestureRecognizerStateBegan ||
+        gesture.state == UIGestureRecognizerStateChanged;
+  };
+  if (active(_orbitGesture) || active(_zoomGesture)) {
+    [self pauseOverviewOrbit];
+    return;
+  }
+  const CFTimeInterval now = CACurrentMediaTime();
+  if (now < _overviewOrbitResumeAfter) return;
+  if (_overviewOrbitLastFrame == 0) {
+    // Continue from the actual manually selected yaw rather than jumping to zero.
+    _overviewOrbitPhase = std::asin(std::max(-1.0, std::min(1.0,
+        _orbitYaw / kSWYTCHOOverviewYawLimit)));
+    _overviewOrbitLastFrame = now;
+    return;
+  }
+  // Do not catch up elapsed animation time after app suspension or a slow frame.
+  const double dt = std::max(0.0, std::min(0.05, now - _overviewOrbitLastFrame));
+  _overviewOrbitLastFrame = now;
+  _overviewOrbitPhase = std::remainder(_overviewOrbitPhase +
+      dt * 6.283185307179586 / kSWYTCHOOverviewPeriod, 6.283185307179586);
+  _orbitYaw = kSWYTCHOOverviewYawLimit * std::sin(_overviewOrbitPhase);
+  [self applyModelCamera];
 }
 
 - (void)applyModelCamera {
@@ -1072,6 +1124,12 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   NSLog(@"SWYTCHO_INTERACTION: orbit, pinch and tap installed");
 }
 
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture shouldReceiveTouch:(UITouch *)touch {
+  if (gesture == _orbitGesture || gesture == _zoomGesture || gesture == _pickGesture)
+    [self pauseOverviewOrbit];
+  return YES;
+}
+
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gesture {
   if (gesture == _orbitGesture || gesture == _zoomGesture || gesture == _pickGesture) {
     return _modelInScene && _currentAsset && _camera && self.window != nil &&
@@ -1096,6 +1154,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
 
 - (void)handleModelPan:(UIPanGestureRecognizer *)gesture {
   if (!_modelInScene || !_camera || _floorCameraAnimating || ![NSThread isMainThread]) return;
+  [self pauseOverviewOrbit];
   if (gesture.state == UIGestureRecognizerStateBegan) {
     NSLog(@"SWYTCHO_INTERACTION: orbit began");
   }
@@ -1103,9 +1162,18 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
       gesture.state == UIGestureRecognizerStateChanged) {
     const CGPoint delta = [gesture translationInView:gesture.view];
     [gesture setTranslation:CGPointZero inView:gesture.view];
-    _orbitYaw = std::remainder(_orbitYaw - delta.x * 0.008, 6.283185307179586);
-    if (delta.y != 0.0) {
-      _orbitPitch = std::max(-1.55, std::min(1.55, _orbitPitch + delta.y * 0.008));
+    const double yaw = _orbitYaw - delta.x * 0.008;
+    if (_openFloor < 0) {
+      _orbitYaw = std::max(-kSWYTCHOOverviewYawLimit, std::min(kSWYTCHOOverviewYawLimit, yaw));
+      if (delta.y != 0.0) {
+        const double upper = _cameraMode == "top" ? 1.5707963267948966 : kSWYTCHOOverviewPitchLimit;
+        _orbitPitch = std::max(0.0, std::min(upper, _orbitPitch + delta.y * 0.008));
+      }
+    } else {
+      _orbitYaw = std::remainder(yaw, 6.283185307179586);
+      if (delta.y != 0.0) {
+        _orbitPitch = std::max(1.0821041362364843, std::min(1.5707963267948966, _orbitPitch + delta.y * 0.008));
+      }
     }
     [self applyModelCamera];
   }
@@ -1113,6 +1181,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
 
 - (void)handleModelPinch:(UIPinchGestureRecognizer *)gesture {
   if (!_modelInScene || !_camera || _floorCameraAnimating || ![NSThread isMainThread]) return;
+  [self pauseOverviewOrbit];
   if (gesture.state == UIGestureRecognizerStateBegan) {
     NSLog(@"SWYTCHO_INTERACTION: pinch began");
   }
@@ -1128,6 +1197,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
 - (void)handleModelTap:(UITapGestureRecognizer *)gesture {
   if (gesture.state != UIGestureRecognizerStateRecognized || !_modelInScene ||
       !_filamentView || !_currentAsset || _floorCameraAnimating || ![NSThread isMainThread]) return;
+  [self pauseOverviewOrbit];
   if ([[NSUserDefaults standardUserDefaults] boolForKey:@"SWYTCHODisablePicking"]) return;
   UIView *surface = [self renderSurface];
   const CGSize points = surface.bounds.size;
@@ -1580,6 +1650,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
 - (void)resetFloorBindings {
   ++_pickEpoch;
   _floorCameraAnimating = false;
+  [self pauseOverviewOrbit];
   _openFloor = -1;
   _floors.clear();
   _meshFloor.clear();
@@ -1666,7 +1737,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
 
 - (BOOL)applySelectedFloor:(int32_t)floor {
   if (!_modelInScene || !_currentAsset || !_scene || !_camera) return NO;
-  if (floor == _openFloor) return YES;
+  if (floor == _openFloor && (floor >= 0 || _floorCameraAnimating)) return YES;
   if (floor < -1) return NO;
   const auto target = _floors.find(floor);
   if (floor >= 0 && (target == _floors.end() || target->second.meshes.empty() ||
@@ -1691,11 +1762,13 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
     if (!std::isfinite(distance) || distance <= 0) return NO;
     to = {box.center.x, box.center.y, box.center.z, distance, 0.0,
           1.5707963267948966, 1.0};
-    // During a reverse transition, keep the originally saved overview pose.
-    if (_openFloor < 0 && !_floorCameraAnimating) _overviewPose = from;
+  } else {
+    // ALL and Back always target the original, front-facing asset pose.
+    _cameraMode = "front";
   }
 
   ++_pickEpoch;
+  [self pauseOverviewOrbit];
   // Restore previous visibility before applying a new isolation. No transforms
   // or source assets are mutated; remove/add only renderable entities.
   for (const auto entity : _hiddenFloorMeshes) _scene->addEntity(entity);
@@ -1745,6 +1818,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
     _orbitYaw = b.yaw;
     _zoomFactor = b.zoom;
     _floorCameraAnimating = false;
+    [self pauseOverviewOrbit];
     NSLog(@"SWYTCHO_FLOOR: %@ ordinal=%d", _openFloor >= 0 ? @"opened" : @"restored", _openFloor);
   }
   [self applyModelCamera];
@@ -1843,6 +1917,8 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   }
   const bool floorChanged = _selectedFloor != newProps.selectedFloor;
   _selectedFloor = newProps.selectedFloor;
+  const bool resetRequested = _cameraResetKey != newProps.cameraResetKey;
+  _cameraResetKey = newProps.cameraResetKey;
 
   if (_modelPath != previousModelPath) {
     if (_diagnosticStage >= 3) {
@@ -1859,7 +1935,9 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
     }
   }
 
-  if (_modelPath == previousModelPath && floorChanged && _modelInScene) {
+  if (_modelPath == previousModelPath && resetRequested && _modelInScene) {
+    [self applySelectedFloor:-1];
+  } else if (_modelPath == previousModelPath && floorChanged && _modelInScene) {
     if (![self applySelectedFloor:_selectedFloor]) {
       [self emitFloorSelected:_openFloor];
     }

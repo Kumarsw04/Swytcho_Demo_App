@@ -38,6 +38,10 @@ class NativeHouseViewManager(
     override fun setSelectedFloor(view: NativeHouseView, selectedFloor: Int) {
         view.setSelectedFloor(selectedFloor)
     }
+    @ReactProp(name = "cameraResetKey", defaultInt = 0)
+    override fun setCameraResetKey(view: NativeHouseView, cameraResetKey: Int) {
+        view.setCameraResetKey(cameraResetKey)
+    }
     @ReactProp(name = "modelPath")
     override fun setModelPath(view: NativeHouseView, value: String?) {
         view.setModelPath(value)
