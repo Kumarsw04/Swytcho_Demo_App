@@ -107,6 +107,21 @@ enum SWYTCHOModelPackLoader {
             try fileManager.copyItem(at: downloaded, to: archiveURL)
         }
 
+        let archiveSize = try archiveURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        guard archiveSize > 0 && archiveSize <= 80 * 1024 * 1024 else {
+            throw SWYTCHOModelPackError.invalidManifest
+        }
+        let allowed: Set<String> = ["manifest.json", "geometry.glb", "nodes.json", "config.json", "electrical_network.json"]
+        var seen = Set<String>()
+        let archive = try Archive(url: archiveURL, accessMode: .read)
+        for entry in archive {
+            let cap: UInt64 = entry.path == "geometry.glb" ? 50 * 1024 * 1024 : 4 * 1024 * 1024
+            guard entry.type == .file, allowed.contains(entry.path),
+                  seen.insert(entry.path).inserted, entry.uncompressedSize > 0,
+                  UInt64(entry.uncompressedSize) <= cap else {
+                throw SWYTCHOModelPackError.invalidManifest
+            }
+        }
         let extracted = staging.appendingPathComponent(
             "contents",
             isDirectory: true
@@ -144,7 +159,11 @@ enum SWYTCHOModelPackLoader {
 
         guard manifest.format == "swytcho-modelpack",
               manifest.version == 1,
-              !manifest.modelId.isEmpty else {
+              !manifest.modelId.isEmpty,
+              manifest.geometry == "geometry.glb", manifest.geometrySha256 != nil,
+              manifest.nodeMap == "nodes.json", manifest.configuration == "config.json",
+              manifest.electricalNetwork == nil || (manifest.electricalNetwork == "electrical_network.json" &&
+                  manifest.filesSha256?["electrical_network.json"] != nil) else {
             throw SWYTCHOModelPackError.invalidManifest
         }
 

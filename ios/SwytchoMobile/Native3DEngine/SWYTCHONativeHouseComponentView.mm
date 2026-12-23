@@ -15,6 +15,10 @@
 #import <react/renderer/components/SwytchoNativeHouseSpec/RCTComponentViewHelpers.h>
 
 #include <filament/Engine.h>
+#include <filament/Material.h>
+#include <filament/MaterialInstance.h>
+#include <math/vec3.h>
+#include <math/vec4.h>
 #include <filament/Renderer.h>
 #include <filament/SwapChain.h>
 #include <filament/View.h>
@@ -103,6 +107,13 @@ struct SWYTCHOCableBinding {
   bool complete() const {
     return std::all_of(phases.begin(), phases.end(), [](const auto &p) { return !p.empty(); });
   }
+};
+
+struct SWYTCHOFloorTint {
+  utils::Entity entity;
+  size_t primitive;
+  filament::MaterialInstance const *original;
+  filament::MaterialInstance *tint;
 };
 
 struct SWYTCHOCameraPose {
@@ -299,14 +310,13 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
 - (void)bindElectricalCables;
 - (void)updateElectricalFlow;
 - (void)applyCableVisibility;
+- (void)updateFloorLights:(NSSet<NSString *> *)wanted;
+- (void)emitBuildingFailure:(NSString *)message;
 - (void)resetElectricalBindings;
 - (BOOL)applySelectedFloor:(int32_t)floor;
 - (void)emitFloorSelected:(int32_t)floor;
 - (void)advanceFloorCamera;
 - (void)resetFloorBindings;
-- (void)createFloorSelector;
-- (void)handleFloorButton:(UIButton *)button;
-- (void)updateFloorSelector;
 @end
 
 @implementation SWYTCHONativeHouseComponentView {
@@ -316,13 +326,16 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   CADisplayLink *_glDisplayLink;
   BOOL _useOpenGL;
 #endif
-  UILabel *_statusLabel;
   UIPanGestureRecognizer *_orbitGesture;
   UIPinchGestureRecognizer *_zoomGesture;
   UITapGestureRecognizer *_pickGesture;
-  UIScrollView *_floorSelector;
   std::unique_ptr<utils::NameComponentManager> _nodeNames;
   double _orbitYaw;
+  double _packFrontOffset;
+  bool _inventoryInspection;
+  std::map<utils::Entity, std::string> _slotsByRoot;
+  std::map<utils::Entity, std::string> _slotsByMesh;
+  std::map<std::string, std::string> _installedSlots;
   double _orbitPitch;
   double _zoomFactor;
   int32_t _cameraResetKey;
@@ -382,6 +395,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   std::set<utils::Entity> _wireMeshes;
   std::set<utils::Entity> _phaseMeshes;
   std::set<std::string> _energizedCables;
+  std::map<std::string, std::vector<SWYTCHOFloorTint>> _litFloorMaterials;
   CFTimeInterval _lastCableFrame;
   bool _loggedCableAnimation;
   int32_t _selectedFloor; // last requested React Native prop
@@ -574,7 +588,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
 
           filament::Renderer::ClearOptions clearOptions;
           clearOptions.clear = true;
-          clearOptions.clearColor = {0.04, 0.07, 0.10, 1.0};
+          clearOptions.clearColor = {0.78f, 0.85f, 0.84f, 1.0f};
 
           _renderer->setClearOptions(clearOptions);
 
@@ -602,32 +616,6 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
       }
     }
 
-    _statusLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-    _statusLabel.textAlignment = NSTextAlignmentCenter;
-    _statusLabel.numberOfLines = 0;
-    _statusLabel.font =
-        [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
-    _statusLabel.textColor = [UIColor whiteColor];
-
-    _statusLabel.text = (_engine && _renderer && _filamentView && _scene &&
-                         _camera && _swapChain && _assetLoader && _resourceLoader &&
-                         _materialProvider && _textureDecoder)
-        ? @"SWYTCHO Filament initialized\nChoose a building to load"
-        : @"SWYTCHO: native renderer unavailable";
-
-    if (_diagnosticStage == 0) {
-      _statusLabel.text = @"SWYTCHO diagnostic: native rendering disabled";
-    } else if (_engine && _renderer && _filamentView && _scene &&
-               _camera && _swapChain) {
-      if (_diagnosticStage == 1) {
-        _statusLabel.text = @"SWYTCHO diagnostic: initialized, frames disabled";
-      } else if (_diagnosticStage == 2) {
-        _statusLabel.text = @"SWYTCHO diagnostic: empty scene";
-      }
-    }
-
-    _statusLabel.userInteractionEnabled = NO;
-    [self addSubview:_statusLabel];
     [self resetModelOrbit];
     [self installModelGestures:[self renderSurface]];
     _applicationActive = UIApplication.sharedApplication.applicationState == UIApplicationStateActive;
@@ -672,12 +660,6 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
     }
   }
 #endif
-  _statusLabel.frame = CGRectInset(self.bounds, 16, 16);
-  if (_floorSelector) {
-    _floorSelector.frame = CGRectMake(0, std::max(0.0, double(self.bounds.size.height) - 42.0),
-                                      self.bounds.size.width, 42);
-  }
-
   [self updateRenderingState];
 }
 
@@ -825,9 +807,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
       [self pauseOverviewOrbit];
       // Apply the current payload before the first visible model frame.
       [self updateElectricalFlow];
-      [self createFloorSelector];
       _modelEventPending = true;
-      _statusLabel.hidden = YES;
 
       NSLog(@"SWYTCHO_FILAMENT: Building added to scene");
       if (_selectedFloor >= 0 && ![self applySelectedFloor:_selectedFloor]) {
@@ -880,6 +860,15 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   }
 }
 
+- (void)emitBuildingFailure:(NSString *)message {
+  if (!_eventEmitter) return;
+  auto emitter = std::static_pointer_cast<const SWYTCHONativeHouseEventEmitter>(_eventEmitter);
+  SWYTCHONativeHouseEventEmitter::OnModelPackLoaded event{};
+  NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"loadError":message} options:0 error:nullptr];
+  event.electricalNetworkJson = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding].UTF8String ?: "";
+  emitter->onModelPackLoaded(event);
+}
+
 - (void)emitLoadedModelPack {
   if (!_modelInScene || !_eventEmitter || !_loadedModelPackInfo) return;
   _modelEventPending = false;
@@ -899,7 +888,33 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   const auto emitter = std::static_pointer_cast<const SWYTCHONativeHouseEventEmitter>(_eventEmitter);
   SWYTCHONativeHouseEventEmitter::OnModelPackLoaded event{};
   event.modelId = modelId.UTF8String ?: "";
-  event.electricalNetworkJson = network.UTF8String ?: "";
+  NSMutableArray *floors = [NSMutableArray array], *items = [NSMutableArray array], *drawable = [NSMutableArray array];
+  for (const auto &pair : _floors) {
+    if (pair.second.meshes.empty()) continue;
+    [floors addObject:@{@"id":@(pair.second.id.c_str()), @"label":@(pair.second.label.c_str()), @"ordinal":@(pair.first)}];
+  }
+  NSMutableSet *keyed = [NSMutableSet set];
+  for (const auto &mesh : _meshObjectRoot) {
+    const auto ob = _objectRoots.find(mesh.second);
+    if (ob != _objectRoots.end()) [keyed addObject:@(ob->second.assetKey.c_str())];
+  }
+  NSDictionary *mapping = SWYTCHOReadMetadata(_loadedModelPackInfo[@"nodesPath"]);
+  if ([mapping[@"nodes"] isKindOfClass:[NSArray class]]) for (id n in mapping[@"nodes"]) {
+    if (![n isKindOfClass:[NSDictionary class]] || ![keyed containsObject:SWYTCHOString(n[@"assetKey"])] ||
+        SWYTCHOString(n[@"slotId"]).length) continue;
+    NSMutableDictionary *item = [NSMutableDictionary dictionary];
+    for (NSString *key in @[@"assetKey",@"nodeName",@"category",@"role",@"meterId",@"electricalNodeId",@"floorId"]) {
+      if ([n[key] isKindOfClass:[NSString class]]) item[key] = n[key];
+    }
+    [items addObject:item];
+  }
+  for (const auto &c : _cableTracks) if (c.second.complete()) [drawable addObject:@(c.first.c_str())];
+  NSMutableDictionary *root = network.length ? [SWYTCHOReadMetadata(path) mutableCopy] : [NSMutableDictionary dictionary];
+  root[@"buildingView"] = @{@"floors":floors,@"equipment":items,@"drawable":drawable};
+  NSData *envelope = root ? [NSJSONSerialization dataWithJSONObject:root options:0 error:nullptr] : nil;
+  if (!envelope) { [self emitBuildingFailure:@"Invalid building metadata"]; return; }
+  NSString *value = [[NSString alloc] initWithData:envelope encoding:NSUTF8StringEncoding];
+  event.electricalNetworkJson = value.UTF8String ?: "";
   emitter->onModelPackLoaded(event);
   NSLog(@"SWYTCHO_ENGINE: ModelPack event emitted %@ networkChars=%lu",
         modelId, (unsigned long)network.length);
@@ -907,6 +922,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
 
 - (void)unloadCurrentModel {
   [self resetPerformanceWindow];
+  [self updateFloorLights:[NSSet set]];
   [self resetElectricalBindings];
   [self resetFloorBindings];
   _firstModelFrameSubmitted = false;
@@ -999,6 +1015,17 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   _modelLoading = true;
   _modelInScene = false;
 
+  // ModelPack yaw uses 180° for a camera on +Z. The iOS orbit uses 0 for +Z.
+  NSDictionary *packConfig = SWYTCHOReadMetadata(_loadedModelPackInfo[@"configurationPath"]);
+  _inventoryInspection = [packConfig[@"runtimePlacement"] isKindOfClass:[NSNumber class]] &&
+      [packConfig[@"runtimePlacement"] boolValue];
+  NSDictionary *cameraInfo = [packConfig[@"camera"] isKindOfClass:[NSDictionary class]] ? packConfig[@"camera"] : nil;
+  id heading = cameraInfo[@"frontYawDegrees"];
+  _packFrontOffset = 0.0;
+  if ([heading isKindOfClass:[NSNumber class]] && std::isfinite([heading doubleValue]) &&
+      std::abs([heading doubleValue]) <= 360.0) {
+    _packFrontOffset = (180.0 - [heading doubleValue]) * 3.141592653589793 / 180.0;
+  }
   // Universal initial camera framing from GLB bounds.
   // Each ModelPack's config.json will refine this later.
   auto bounds = _currentAsset->getBoundingBox();
@@ -1015,7 +1042,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   // Camera orientation will later follow config.json for each model.
   const float radius = std::max(
       std::sqrt(half.x * half.x + half.y * half.y + half.z * half.z),
-      0.5f);
+      _inventoryInspection ? 0.001f : 0.5f);
   const CGSize drawable = [self renderDrawableSize];
   const double aspect = drawable.height > 0
       ? static_cast<double>(drawable.width / drawable.height)
@@ -1039,8 +1066,6 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   [self applyModelCamera];
   [self updateViewportForSize:[self renderDrawableSize]];
 
-  _statusLabel.hidden = NO;
-  _statusLabel.text = @"Loading 3D building...";
 
   NSLog(@"SWYTCHO_FILAMENT: GLB accepted, resources loading");
 
@@ -1094,7 +1119,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   const double x = _modelCenterX, y = _modelCenterY, z = _modelCenterZ;
   const double distance = _modelCameraDistance * _zoomFactor;
   const double cp = std::cos(_orbitPitch), sp = std::sin(_orbitPitch);
-  const double cy = std::cos(_orbitYaw), sy = std::sin(_orbitYaw);
+  const double cy = std::cos(_orbitYaw + _packFrontOffset), sy = std::sin(_orbitYaw + _packFrontOffset);
   // Analytic up vector remains valid even for an exact overhead camera.
   _camera->lookAt({x + distance * cp * sy, y + distance * sp,
                    z + distance * cp * cy}, {x, y, z},
@@ -1172,7 +1197,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
     } else {
       _orbitYaw = std::remainder(yaw, 6.283185307179586);
       if (delta.y != 0.0) {
-        _orbitPitch = std::max(1.0821041362364843, std::min(1.5707963267948966, _orbitPitch + delta.y * 0.008));
+        _orbitPitch = std::max(_inventoryInspection ? 0.5235987755982988 : 1.0821041362364843, std::min(1.5707963267948966, _orbitPitch + delta.y * 0.008));
       }
     }
     [self applyModelCamera];
@@ -1227,6 +1252,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   if (version != _modelRequestVersion || epoch != _pickEpoch || !_currentAsset ||
       !_modelInScene || _floorCameraAnimating || !self.window) return;
   if (entity.isNull()) {
+    if (_openFloor >= 0 && [self applySelectedFloor:-1]) [self emitFloorSelected:-1];
     NSLog(@"SWYTCHO_INTERACTION: pick missed");
     return;
   }
@@ -1237,6 +1263,10 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   if (_wireMeshes.count(entity)) return;
   const auto floor = _meshFloor.find(entity);
   if (_openFloor >= 0 && (floor == _meshFloor.end() || floor->second != _openFloor)) return;
+  if (_openFloor >= 0 && !_meshObjectRoot.count(entity) && !_equipmentMeshes.count(entity)) {
+    if ([self applySelectedFloor:-1]) [self emitFloorSelected:-1];
+    return;
+  }
   if (_openFloor < 0 && floor != _meshFloor.end() && !_equipmentMeshes.count(entity)) {
     if (_eventEmitter && [self applySelectedFloor:floor->second]) {
       [self emitFloorSelected:floor->second];
@@ -1259,7 +1289,14 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   if (_eventEmitter) {
     const auto emitter = std::static_pointer_cast<const SWYTCHONativeHouseEventEmitter>(_eventEmitter);
     SWYTCHONativeHouseEventEmitter::OnObjectSelected event{};
-    event.assetKey = binding.assetKey;
+    const auto meshSlot = _slotsByMesh.find(entity);
+    if (meshSlot != _slotsByMesh.end()) {
+      const auto active = _installedSlots.find(meshSlot->second);
+      if (active == _installedSlots.end()) return;
+      event.assetKey = active->second;
+    } else {
+      event.assetKey = binding.assetKey;
+    }
     event.nodeName = binding.nodeName;
     event.category = binding.category;
     event.floor = ordinal;
@@ -1346,6 +1383,8 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   // fails closed; missing connection states default to de-energized.
   std::set<std::string> active;
   std::map<std::string, double> speeds;
+  std::map<std::string, std::string> nextSlots;
+  NSMutableSet<NSString *> *lit = [NSMutableSet set];
   if (!_cableModelId.empty() && !_flowStateJson.empty() && _flowStateJson.size() <= 4 * 1024 * 1024) {
     NSData *data = [NSData dataWithBytes:_flowStateJson.data() length:_flowStateJson.size()];
     id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nullptr];
@@ -1378,7 +1417,22 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
         }
       }
     }
+    id bindings = root[@"inventoryBindings"];
+    if (valid && [bindings isKindOfClass:[NSArray class]]) {
+      std::set<std::string> ids;
+      for (id entry in bindings) {
+        if (![entry isKindOfClass:[NSDictionary class]]) { valid = false; break; }
+        NSString *slot = SWYTCHOString(entry[@"slotId"]);
+        NSString *instance = SWYTCHOString(entry[@"instanceId"]);
+        if (!slot.length || !instance.length || !ids.insert(instance.UTF8String).second ||
+            !nextSlots.emplace(slot.UTF8String, instance.UTF8String).second) { valid = false; break; }
+      }
+    }
+    if (valid && [root[@"litFloorIds"] isKindOfClass:[NSArray class]]) {
+      for (id floorID in root[@"litFloorIds"]) if ([floorID isKindOfClass:[NSString class]]) [lit addObject:floorID];
+    }
     if (!valid) {
+      nextSlots.clear();
       active.clear();
       speeds.clear();
       NSLog(@"SWYTCHO_WIRE: rejected flow payload (schema, model, connection or speed mismatch)");
@@ -1389,6 +1443,9 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
     if (!on || !_energizedCables.count(entry.first)) entry.second.phaseProgress = 0.0;
     entry.second.pulseSpeed = on ? speeds.at(entry.first) : 0.0;
   }
+  if (nextSlots != _installedSlots) ++_pickEpoch;
+  _installedSlots.swap(nextSlots);
+  [self updateFloorLights:lit];
   _energizedCables.swap(active);
   // Do not accumulate elapsed time while all connections are off.
   if (_energizedCables.empty()) _lastCableFrame = 0;
@@ -1402,8 +1459,55 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
         (unsigned long)_energizedCables.size(), (unsigned long)_cableTracks.size(), (unsigned long)drawable);
 }
 
+- (void)updateFloorLights:(NSSet<NSString *> *)wanted {
+  if (!_engine || !_currentAsset) { _litFloorMaterials.clear(); return; }
+  auto &rm = _engine->getRenderableManager();
+  for (auto it = _litFloorMaterials.begin(); it != _litFloorMaterials.end();) {
+    if ([wanted containsObject:@(it->first.c_str())]) { ++it; continue; }
+    for (const auto &swap : it->second) {
+      const auto ri = rm.getInstance(swap.entity);
+      if (ri.isValid()) rm.setMaterialInstanceAt(ri, swap.primitive, swap.original);
+      _engine->destroy(swap.tint);
+    }
+    it = _litFloorMaterials.erase(it);
+  }
+  for (const auto &entry : _floors) {
+    const auto &floor = entry.second;
+    if (![wanted containsObject:@(floor.id.c_str())] || _litFloorMaterials.count(floor.id)) continue;
+    auto &swaps = _litFloorMaterials[floor.id];
+    for (auto mesh : floor.meshes) {
+      if (_wireMeshes.count(mesh) || _meshObjectRoot.count(mesh) || _equipmentMeshes.count(mesh)) continue;
+      const auto ri = rm.getInstance(mesh);
+      if (!ri.isValid()) continue;
+      for (size_t i = 0; i < rm.getPrimitiveCount(ri); ++i) {
+        const auto *src = rm.getMaterialInstanceAt(ri, i);
+        if (!src) continue;
+        const auto *mat = src->getMaterial();
+        if (!mat || (!mat->hasParameter("baseColorFactor") && !mat->hasParameter("emissiveFactor"))) continue;
+        auto *copy = filament::MaterialInstance::duplicate(src, "SWYTCHO floor");
+        if (!copy) continue;
+        if (mat->hasParameter("baseColorFactor"))
+          copy->setParameter("baseColorFactor", filament::math::float4{0.42f, 1.f, 0.68f, 1.f});
+        if (mat->hasParameter("emissiveFactor"))
+          copy->setParameter("emissiveFactor", filament::math::float3{0.05f, 0.48f, 0.22f});
+        rm.setMaterialInstanceAt(ri, i, copy);
+        swaps.push_back({mesh, i, src, copy});
+      }
+    }
+  }
+}
+
 - (void)applyCableVisibility {
   if (!_modelInScene || !_scene || !_currentAsset) return;
+  // Installed appliances stay visible when power is off. Never resurrect another floor.
+  for (const auto &pair : _slotsByMesh) {
+    const auto floor = _meshFloor.find(pair.first);
+    const bool show = _installedSlots.count(pair.second) &&
+        (_openFloor < 0 || (floor != _meshFloor.end() && floor->second == _openFloor));
+    const bool present = _scene->hasEntity(pair.first);
+    if (show && !present) _scene->addEntity(pair.first);
+    if (!show && present) _scene->remove(pair.first);
+  }
   // Reconcile every phase on state/floor changes, including unbound meshes.
   // GLB materials retain authored colors (same contract as Android).
   std::set<utils::Entity> wanted;
@@ -1412,7 +1516,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
     if (found == _cableTracks.end() || !found->second.complete()) continue;
     for (auto entity : found->second.phases[found->second.phase()]) {
       const auto floor = _meshFloor.find(entity);
-      if (_openFloor < 0 || (floor != _meshFloor.end() && floor->second == _openFloor)) wanted.insert(entity);
+      if (_openFloor < 0 || floor == _meshFloor.end() || floor->second == _openFloor) wanted.insert(entity);
     }
   }
   for (auto entity : _phaseMeshes) {
@@ -1447,8 +1551,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
     }
     for (auto entity : track.phases[track.phase()]) {
       const auto floor = _meshFloor.find(entity);
-      const bool show = _openFloor < 0 ||
-          (floor != _meshFloor.end() && floor->second == _openFloor);
+      const bool show = _openFloor < 0 || floor == _meshFloor.end() || floor->second == _openFloor;
       if (show && !_scene->hasEntity(entity)) _scene->addEntity(entity);
     }
     ++changed;
@@ -1543,14 +1646,20 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
     NSString *category = [[SWYTCHOString(node[@"category"])
         stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
     if (!name.length || !category.length) continue;
-    const bool overview = [@[@"solar", @"ev", @"dg", @"pump"] containsObject:category];
+    NSString *slotID = SWYTCHOString(node[@"slotId"]);
+    const bool conditional = slotID.length > 0;
+    if (conditional && ![slotID isEqualToString:SWYTCHOString(node[@"assetKey"])]) continue;
+    const bool overview = conditional || [SWYTCHOString(node[@"role"]) isEqualToString:@"main_equipment"] ||
+        [@[@"solar", @"ev", @"dg", @"pump", @"meter", @"main_meter", @"flat_meter", @"floor_meter",
+           @"unit_meter", @"building_meter", @"society_meter", @"generator", @"water_pump", @"ev_charger",
+           @"solar_panel", @"lift", @"transformer", @"inverter", @"battery", @"substation"] containsObject:category];
     if (overview) {
       addNamedRoots(name, equipmentRoots);
       if ([category isEqualToString:@"solar"]) addNamedRoots(name, solarRoots);
     }
     // Structural/route categories are not appliance identity, even if a pack
     // marks them selectable for a separate interaction mode.
-    if ([@[@"floor", @"roof", @"building", @"room", @"wall", @"walls", @"slab",
+    if ([@[@"floor", @"floor_group", @"roof", @"building", @"room", @"wall", @"walls", @"slab",
            @"partition", @"facade", @"structure", @"structural", @"geometry",
            @"wire", @"cable", @"connection", @"anchor", @"none", @"unmapped"] containsObject:category]) continue;
     NSString *key = SWYTCHOString(node[@"assetKey"]);
@@ -1563,7 +1672,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
       ++fallbackKeys;
     }
     const size_t matches = _currentAsset->getEntitiesByName(name.UTF8String, nullptr, 0);
-    if (!matches || (!overview && matches != 1)) {
+    if (!matches || ((conditional || ![@[@"solar", @"ev", @"dg", @"pump"] containsObject:category]) && matches != 1)) {
       NSLog(@"SWYTCHO_OBJECT: missing or ambiguous root %@ matches=%lu", name, (unsigned long)matches);
       continue;
     }
@@ -1581,6 +1690,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
         }
       } else {
         _objectRoots.emplace(root, candidate);
+        if (conditional) _slotsByRoot.emplace(root, slotID.UTF8String);
       }
     }
   }
@@ -1617,6 +1727,8 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
     if (overviewRoot && !roofRoots.count(overviewRoot)) _meshOverviewRoot.emplace(mesh, overviewRoot);
     if (objectRoot && !roofRoots.count(objectRoot)) {
       const auto &object = _objectRoots.at(objectRoot);
+      const auto slot = _slotsByRoot.find(objectRoot);
+      if (slot != _slotsByRoot.end()) _slotsByMesh.emplace(mesh, slot->second);
       if (object.overviewEquipment || (ordinal >= 0 && !roofMesh && !solarMesh)) {
         _meshObjectRoot.emplace(mesh, objectRoot);
       }
@@ -1655,76 +1767,14 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   _floors.clear();
   _meshFloor.clear();
   _equipmentMeshes.clear();
+  _slotsByRoot.clear();
+  _slotsByMesh.clear();
+  _installedSlots.clear();
   _objectRoots.clear();
   _meshObjectRoot.clear();
   _meshOverviewRoot.clear();
   // On unload the entire asset is removed/destroyed; never re-add stale handles.
   _hiddenFloorMeshes.clear();
-  [_floorSelector removeFromSuperview];
-  _floorSelector = nil;
-}
-
-// Same functional floor selector as Android. This is also the fallback for
-// floors whose visible exterior is occluded by another mesh or a roof.
-- (void)createFloorSelector {
-  [_floorSelector removeFromSuperview];
-  _floorSelector = nil;
-  bool any = false;
-  for (const auto &item : _floors) {
-    if (item.second.hasBounds && !item.second.meshes.empty() &&
-        SWYTCHOFiniteBounds(item.second.worldBounds)) { any = true; break; }
-  }
-  if (!any) return;
-  _floorSelector = [[UIScrollView alloc] initWithFrame:CGRectZero];
-  _floorSelector.backgroundColor = [UIColor colorWithRed:0.07 green:0.15 blue:0.13 alpha:0.92];
-  _floorSelector.showsHorizontalScrollIndicator = NO;
-  _floorSelector.alwaysBounceHorizontal = NO;
-  _floorSelector.accessibilityIdentifier = @"swytcho.floorSelector";
-  CGFloat x = 8;
-  auto addButton = [&](NSString *label, int32_t ordinal) {
-    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
-    [button setTitle:label forState:UIControlStateNormal];
-    [button setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    button.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
-    button.tag = static_cast<NSInteger>(ordinal) + 1;
-    button.accessibilityLabel = ordinal < 0 ? @"Show complete building" :
-        [NSString stringWithFormat:@"Open %@", label];
-    button.layer.cornerRadius = 7;
-    [button addTarget:self action:@selector(handleFloorButton:) forControlEvents:UIControlEventTouchUpInside];
-    const CGFloat width = std::max<CGFloat>(52, [button sizeThatFits:CGSizeMake(300, 34)].width + 20);
-    button.frame = CGRectMake(x, 4, width, 34);
-    x += width + 6;
-    [_floorSelector addSubview:button];
-  };
-  addButton(@"ALL", -1);
-  for (const auto &item : _floors) {
-    if (!item.second.hasBounds || item.second.meshes.empty() ||
-        !SWYTCHOFiniteBounds(item.second.worldBounds)) continue;
-    NSString *label = [NSString stringWithUTF8String:item.second.label.c_str()];
-    addButton(label ?: [NSString stringWithFormat:@"Floor %d", item.first], item.first);
-  }
-  _floorSelector.contentSize = CGSizeMake(x + 2, 42);
-  [self addSubview:_floorSelector];
-  [self updateFloorSelector];
-  [self setNeedsLayout];
-}
-
-- (void)handleFloorButton:(UIButton *)button {
-  if (!_eventEmitter || button.superview != _floorSelector || !_modelInScene) return;
-  const int32_t ordinal = static_cast<int32_t>(button.tag - 1);
-  if ([self applySelectedFloor:ordinal]) [self emitFloorSelected:ordinal];
-}
-
-- (void)updateFloorSelector {
-  for (UIView *child in _floorSelector.subviews) {
-    if (![child isKindOfClass:[UIButton class]]) continue;
-    UIButton *button = (UIButton *)child;
-    const bool selected = button.tag == static_cast<NSInteger>(_openFloor) + 1;
-    button.backgroundColor = selected ? [UIColor colorWithRed:0.20 green:0.49 blue:0.34 alpha:1] :
-        [UIColor colorWithRed:0.15 green:0.26 blue:0.22 alpha:1];
-    button.accessibilityTraits = UIAccessibilityTraitButton |
-        (selected ? UIAccessibilityTraitSelected : UIAccessibilityTraitNone);
-  }
 }
 
 - (void)emitFloorSelected:(int32_t)floor {
@@ -1761,9 +1811,9 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
     const double distance = radius / std::sin(std::max(0.1, limited)) * 1.2;
     if (!std::isfinite(distance) || distance <= 0) return NO;
     to = {box.center.x, box.center.y, box.center.z, distance, 0.0,
-          1.5707963267948966, 1.0};
+          _inventoryInspection ? 1.012290966 : 1.5707963267948966, 1.0};
   } else {
-    // ALL and Back always target the original, front-facing asset pose.
+    // Returning to the overview always targets the original, front-facing asset pose.
     _cameraMode = "front";
   }
 
@@ -1791,7 +1841,6 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
   _openFloor = floor;
   // Floor restoration can re-add old phase meshes. Reconcile before drawing.
   [self applyCableVisibility];
-  [self updateFloorSelector];
   _floorCameraFrom = from;
   _floorCameraTo = to;
   _floorCameraStart = CACurrentMediaTime();
@@ -1831,21 +1880,18 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
 
   _loadedModelPackInfo = nil;
   [self unloadCurrentModel];
-  _statusLabel.hidden = NO;
 
   if (_modelPath.empty()) {
-    _statusLabel.text = @"No ModelPack selected";
     return;
   }
 
   NSString *modelURL = [NSString stringWithUTF8String:_modelPath.c_str()];
 
   if (!modelURL) {
-    _statusLabel.text = @"Invalid ModelPack URL";
+    [self emitBuildingFailure:@"Invalid ModelPack URL"];
     return;
   }
 
-  _statusLabel.text = @"Downloading SWYTCHO ModelPack...";
 
   __weak SWYTCHONativeHouseComponentView *weakSelf = self;
 
@@ -1861,10 +1907,9 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
         }
 
         if (error) {
-          NSLog(@"SWYTCHO_MODELPACK: %@", error.localizedDescription);
+          NSLog(@"SWYTCHO_MODELPACK: download or validation failed");
 
-          strongSelf->_statusLabel.text =
-              @"ModelPack download or validation failed";
+          [strongSelf emitBuildingFailure:@"ModelPack download or validation failed"];
           return;
         }
 
@@ -1874,8 +1919,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
             ![[NSFileManager defaultManager]
                 fileExistsAtPath:geometryPath]) {
 
-          strongSelf->_statusLabel.text =
-              @"ModelPack geometry missing";
+          [strongSelf emitBuildingFailure:@"ModelPack geometry missing"];
           return;
         }
 
@@ -1883,8 +1927,7 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
 
 
         if (![strongSelf loadGLBAtPath:geometryPath]) {
-          strongSelf->_statusLabel.text =
-              @"Unable to load building geometry";
+          [strongSelf emitBuildingFailure:@"Unable to load building geometry"];
           return;
         }
 
@@ -1894,8 +1937,6 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
         NSLog(@"SWYTCHO_MODELPACK: Ready %@", modelID);
         NSLog(@"SWYTCHO_MODELPACK: Geometry %@", geometryPath);
 
-        // loadGLBAtPath sets the loading message, and drawInMTKView hides
-        // it only after all geometry and textures are ready.
       }];
 }
 
@@ -1926,7 +1967,6 @@ static NSData *SWYTCHOSimulatorUnlitGLB(NSData *source) {
         NSLog(@"SWYTCHO_DIAG: ModelPack request started");
         [self loadSelectedModelPack];
       } else {
-        _statusLabel.text = @"Starting 3D engine...";
         NSLog(@"SWYTCHO_DIAG: ModelPack deferred until warmup");
       }
     } else {

@@ -25,7 +25,38 @@ internal object UniversalModelPackLoader {
     private const val CONNECT_TIMEOUT_MS = 12000
     private const val READ_TIMEOUT_MS = 30000
 
+    private const val RUNTIME_PREFIX = "runtime-modelpack:"
+
     fun load(context: Context, source: String): LoadedPack {
+        if (source.startsWith(RUNTIME_PREFIX)) {
+            require(source.length <= 64 * 1024) { "Runtime placement request too large" }
+            val request = JSONObject(source.removePrefix(RUNTIME_PREFIX))
+            val baseUrl = request.getString("baseUrl")
+            require(baseUrl.startsWith("https://")) { "Runtime placement requires HTTPS base" }
+            val base = loadBase(context, baseUrl).pack
+            require(base.electricalNetworkJson == null) { "Runtime example expects a geometry-only base" }
+            val result = RuntimePlacementComposer.compose(
+                base.modelId, base.geometry, base.nodesJson, base.configJson, request
+            ) { filename ->
+                val asset = ModelPackReader.fromAsset(context, "v20-appliances/$filename")
+                require(asset.modelId == "appliance_" + filename.removeSuffix(".modelpack")) {
+                    "Appliance identity mismatch"
+                }
+                asset.geometry
+            }
+            val pack = ModelPackReader.ModelPack(
+                result.modelId, result.geometry, result.nodesJson, result.configJson, result.networkJson
+            )
+            val metadata = UniversalHouseMetadata.parse(JSONObject(pack.configJson), JSONObject(pack.nodesJson))
+            // Validate every generated anchor/connection before replacing the visible scene.
+            val routes = ElectricalCableRouteParser.parse(result.networkJson, result.modelId)
+            android.util.Log.i("SWYTCHONativeHouse", "RUNTIME_PLACEMENT: model=${pack.modelId} appliances=${metadata.equipment.size} simulatedBranches=${routes.routes.size}")
+            return LoadedPack(pack, metadata)
+        }
+        return loadBase(context, source)
+    }
+
+    private fun loadBase(context: Context, source: String): LoadedPack {
         val file = resolve(context, source)
         val metadata = ZipFile(file).use { zip ->
             val config = JSONObject(readEntry(zip, "config.json"))
@@ -34,6 +65,7 @@ internal object UniversalModelPackLoader {
         }
         // Keep ModelPackReader as the authority for manifest and GLB validation.
         val pack = ModelPackReader.fromFile(file)
+        require((pack.electricalNetworkJson?.length ?: 0) <= MAX_JSON_BYTES) { "Electrical metadata too large" }
         require(metadata.modelId.isBlank() || metadata.modelId == pack.modelId) {
             "ModelPack modelId does not match its config.json"
         }
@@ -44,8 +76,9 @@ internal object UniversalModelPackLoader {
         val entry = zip.getEntry(name) ?: error("ModelPack missing $name")
         require(entry.size in 1..MAX_JSON_BYTES) { "Invalid $name size" }
         zip.getInputStream(entry).use { input ->
-            val bytes = input.readBytes()
-            require(bytes.size.toLong() <= MAX_JSON_BYTES) { "$name exceeds metadata limit" }
+            val bytes = ByteArray(entry.size.toInt())
+            java.io.DataInputStream(input).readFully(bytes)
+            require(input.read() == -1) { "$name exceeds declared metadata size" }
             return bytes.toString(Charsets.UTF_8)
         }
     }

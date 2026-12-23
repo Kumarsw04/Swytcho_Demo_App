@@ -1,12 +1,11 @@
 package com.swytchomobile.nativefilament
 
+import org.json.JSONObject
+import org.json.JSONArray
 import android.annotation.SuppressLint
 import android.util.Log
 import android.os.Handler
 import android.os.Looper
-import android.graphics.Color
-import android.view.Gravity
-import android.widget.TextView
 import android.view.Choreographer
 import android.view.MotionEvent
 import android.view.SurfaceView
@@ -14,8 +13,6 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewConfiguration
 import android.widget.FrameLayout
-import android.widget.HorizontalScrollView
-import android.widget.LinearLayout
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.WritableMap
 import com.facebook.react.bridge.LifecycleEventListener
@@ -112,7 +109,7 @@ class NativeHouseView(
         modelRequestVersion++
         queuedModel = null
         queuedModelVersion = -1L
-        Log.i(TAG, "ModelPack selection changed: $next (request=$modelRequestVersion)")
+        Log.i(TAG, "ModelPack selection changed: ${describeSource(next)} (request=$modelRequestVersion)")
         // If the SurfaceView is already attached, start the new download.
         // The actual glTF replacement happens on the main render thread.
         requestSelectedModel()
@@ -133,7 +130,36 @@ class NativeHouseView(
      * Validates the electrical payload and accepts it only for the loaded ModelPack.
      * Do not blank visible cables before applying every valid update.
      */
+    // Layer state survives asynchronous gltfio scene additions and floor restoration.
+    // Apply only when bindings change, independently of appliance ON/OFF state.
+    private val inventoryMeshes = mutableMapOf<Int, String>()
+    private var installedSlots: Map<String, String>? = null
+
+    private fun applyInventoryLayers() {
+        val viewer = modelViewer ?: return
+        if (inventoryMeshes.isEmpty()) return
+        val current = activeElectricalFlow?.installed.orEmpty()
+        if (installedSlots == current) return
+        ++pickEpoch
+        clearHighlight()
+        val rm = viewer.engine.renderableManager
+        for ((entity, slot) in inventoryMeshes) {
+            val ri = rm.getInstance(entity)
+            if (ri != 0) rm.setLayerMask(ri, 0xff, if (slot in current) 1 else 0)
+        }
+        installedSlots = current
+    }
+
     private fun refreshElectricalFlow() {
+        try {
+            parseElectricalUpdate()
+        } finally {
+            applyInventoryLayers()
+            floorLightDirty = true
+        }
+    }
+
+    private fun parseElectricalUpdate() {
         val json = pendingFlowStatePayload
 
         if (json.isNullOrBlank()) {
@@ -196,6 +222,10 @@ class NativeHouseView(
 
 
 
+    private fun describeSource(source: String?): String =
+        if (source?.startsWith("runtime-modelpack:") == true) "runtime placement request"
+        else if (source?.startsWith("https://") == true) "HTTPS" else "local"
+
     private fun requestSelectedModel() {
         val source = modelPath ?: return
         val viewer = modelViewer ?: return
@@ -204,7 +234,7 @@ class NativeHouseView(
         if (loadingVersion == version && loadingSource == source) return
         loadingVersion = version
         loadingSource = source
-        Log.i(TAG, "Downloading selected ModelPack (request=$version): $source")
+        Log.i(TAG, "Downloading selected ModelPack (request=$version): ${describeSource(source)}")
         Thread {
             try {
                 val pack = UniversalModelPackLoader.load(context, source)
@@ -217,7 +247,12 @@ class NativeHouseView(
                     startRendering()
                 }
             } catch (error: Exception) {
-                Log.e(TAG, "ModelPack download/validation failed: $source", error)
+                Log.e(TAG, "ModelPack download/validation failed: ${error.javaClass.simpleName}")
+                post {
+                    if (!disposed && modelViewer === viewer && version == modelRequestVersion) {
+                        emitModelPackLoaded("", """{"loadError":"ModelPack download or validation failed"}""")
+                    }
+                }
             }
         }.start()
     }
@@ -296,11 +331,6 @@ class NativeHouseView(
             // The old G+3 demos are not generic ModelPack capabilities.
             // Do not install demo-specific effects on uploaded user houses.
             applyCamera()
-            selectionBadge?.let { removeView(it) }
-            selectionBadge = null
-            createSelectionBadge()
-            createFloorSelector()
-            setBadgeText("Loaded ${pack.modelId} · select a floor or equipment")
             // Codegen may have supplied selectedFloor before GLB geometry was ready.
             pendingSelectedFloor?.let { requested ->
                 pendingSelectedFloor = null
@@ -309,9 +339,10 @@ class NativeHouseView(
             Log.i(TAG, "ModelPack loaded into Filament: ${pack.modelId}")
             emitModelPackLoaded(
                 pack.modelId,
-                pack.electricalNetworkJson
+                buildingEnvelope(pack)
             )
         } catch (error: Exception) {
+            emitModelPackLoaded("", """{"loadError":"Unable to load GLB geometry"}""")
             Log.e(TAG, "ModelPack scene replacement failed: ${pack.modelId}", error)
         }
     }
@@ -320,7 +351,6 @@ class NativeHouseView(
     private var selectedFloor = -1
     private var pendingSelectedFloor: Int? = null
     private val renderableNames = mutableMapOf<Int, String>()
-    private var selectionBadge: TextView? = null
 
     // Preserve the original material binding for every selected primitive.
     // Never edit glTFio's potentially shared original material instances.
@@ -332,6 +362,90 @@ class NativeHouseView(
     )
 
     private val materialSwaps = mutableListOf<MaterialSwap>()
+    private val powerMaterials = mutableMapOf<String, List<MaterialSwap>>()
+    private var floorLightDirty = false
+
+    // Resolve against the Filament hierarchy, never a per-building registry.
+    private fun buildingEnvelope(pack: ModelPackReader.ModelPack): String {
+        val floors = JSONArray()
+        for (level in activeFloors) {
+            if (level.meshEntities.isEmpty()) continue
+            floors.put(JSONObject().put("id",level.meta.id).put("label",level.meta.label)
+                .put("ordinal",level.meta.ordinal))
+        }
+        val found = universalPicks.values.map { it.assetKey }.toSet()
+        val items = JSONArray()
+        val rows = JSONObject(pack.nodesJson).getJSONArray("nodes")
+        for (i in 0 until rows.length()) {
+            val n = rows.optJSONObject(i) ?: continue
+            if (!n.optBoolean("selectable") || n.optString("assetKey") !in found ||
+                n.optString("category") in setOf("floor", "floor_group") || !n.isNull("slotId")) continue
+            val item = JSONObject()
+            for (field in listOf("nodeName","assetKey","category","floorId","role","meterId","electricalNodeId"))
+                if (!n.isNull(field)) item.put(field,n.optString(field))
+            items.put(item)
+        }
+        val info = JSONObject().put("floors",floors).put("equipment",items)
+            .put("drawable", JSONArray(electricalRenderer.drawableIds()))
+        return JSONObject(pack.electricalNetworkJson ?: "{}").put("buildingView",info).toString()
+    }
+
+    // Some host projects use a Filament Java binding without the two-argument
+    // duplicate API. Resolve once per viewer. A fresh instance gives a solid
+    // tint on those builds. The original instance is always restored on OFF.
+    private val duplicateMaterial by lazy(LazyThreadSafetyMode.NONE) {
+        try {
+            MaterialInstance::class.java.getMethod(
+                "duplicate", MaterialInstance::class.java, String::class.java
+            )
+        } catch (_: NoSuchMethodException) { null }
+    }
+
+    private fun floorTint(src: MaterialInstance): MaterialInstance {
+        val clone = try {
+            duplicateMaterial?.invoke(null, src, "Floor active") as? MaterialInstance
+        } catch (_: ReflectiveOperationException) { null }
+        return clone ?: src.material.createInstance()
+    }
+
+    // Only replace materials on floor geometry, never on equipment or animated
+    // wires. Preserve the original texture bindings and restore them on OFF.
+    private fun updateFloorLights(wanted: Set<String>) {
+        val viewer = modelViewer ?: return
+        val rm = viewer.engine.renderableManager
+        for (key in powerMaterials.keys.toList()) {
+            if (key in wanted) continue
+            for (swap in powerMaterials.remove(key).orEmpty()) {
+                val ri = rm.getInstance(swap.entity)
+                if (ri != 0) rm.setMaterialInstanceAt(ri, swap.primitive, swap.original)
+                viewer.engine.destroyMaterialInstance(swap.highlight)
+            }
+        }
+        for (level in activeFloors) {
+            val key = level.meta.id
+            if (key !in wanted || key in powerMaterials) continue
+            val changed = mutableListOf<MaterialSwap>()
+            powerMaterials[key] = changed
+            for (entity in level.meshEntities) {
+                if (universalPicks[entity]?.category != "floor" || entity in roofRenderableEntities ||
+                    renderableNames[entity]?.startsWith("swytcho_wire__") == true) continue
+                val ri = rm.getInstance(entity)
+                if (ri == 0) continue
+                for (i in 0 until rm.getPrimitiveCount(ri)) {
+                    val src = rm.getMaterialInstanceAt(ri,i) ?: continue
+                    val mat = src.material
+                    if (!mat.hasParameter("emissiveFactor") && !mat.hasParameter("baseColorFactor")) continue
+                    val copy = floorTint(src)
+                    if (mat.hasParameter("baseColorFactor"))
+                        copy.setParameter("baseColorFactor", Colors.RgbaType.LINEAR, 0.42f, 1f, 0.68f, 1f)
+                    if (mat.hasParameter("emissiveFactor"))
+                        copy.setParameter("emissiveFactor", Colors.RgbType.LINEAR, 0.05f, 0.48f, 0.22f)
+                    rm.setMaterialInstanceAt(ri,i,copy)
+                    changed.add(MaterialSwap(entity,i,src,copy))
+                }
+            }
+        }
+    }
 
     private data class PickedObject(
         val label: String,
@@ -359,34 +473,6 @@ class NativeHouseView(
         }
     }
 
-    private fun setBadgeText(value: String) {
-        selectionBadge?.apply {
-            text = value
-            visibility = View.VISIBLE
-        }
-    }
-
-    private fun createSelectionBadge() {
-        val badge = TextView(context).apply {
-            setTextColor(Color.WHITE)
-            setBackgroundColor(Color.argb(225, 10, 40, 33))
-            textSize = 11f
-            maxLines = 2
-            gravity = Gravity.CENTER
-            setPadding(14, 9, 14, 9)
-            isClickable = false
-            isFocusable = false
-            text = "Tap a 3D object to inspect"
-        }
-        val params = LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-        ).apply { bottomMargin = (10 * resources.displayMetrics.density).toInt() }
-        addView(badge, params)
-        selectionBadge = badge
-    }
-
     // UNIVERSAL FLOOR / EQUIPMENT CONTROLLER
     // All selection identities are sourced from the currently loaded ModelPack.
     // The GLB hierarchy is resolved by actual Filament entity names + transform parents.
@@ -401,7 +487,8 @@ class NativeHouseView(
         val label: String,
         val category: String,
         val assetKey: String,
-        val floorOrdinal: Int? = null
+        val floorOrdinal: Int? = null,
+        val equipmentFloorOrdinal: Int? = null
     )
     private data class LiftGroup(
         val entity: Int,
@@ -416,7 +503,6 @@ class NativeHouseView(
     private val roofGroupIds = linkedSetOf<Int>()
     private val equipmentRoots = mutableMapOf<Int, UniversalEquipment>()
     private var universalMetadata: UniversalHouseMetadata? = null
-    private var universalFloorBar: HorizontalScrollView? = null
     private var cutawayFloor = -1
     private var cutawayTarget = 0f
     private var cutawayProgress = 0f
@@ -437,13 +523,15 @@ class NativeHouseView(
         roofRenderableEntities.clear()
         roofGroupIds.clear()
         equipmentRoots.clear()
+        inventoryMeshes.clear()
+        installedSlots = null
         aboveHidden = false
         val viewer = modelViewer ?: return
         val asset = viewer.asset ?: return
         val tm = viewer.engine.transformManager
         for (floor in meta.floors) {
             if (!floor.geometryReady) continue
-            val groupEntity = asset.getFirstEntityByName(floor.groupName)
+            val groupEntity = asset.getEntitiesByName(floor.groupName).singleOrNull() ?: continue
             if (groupEntity == 0) {
                 Log.w(TAG, "Floor group not found in GLB: ${floor.groupName}")
                 continue
@@ -459,6 +547,7 @@ class NativeHouseView(
         }
         for (equipment in meta.equipment) {
             val roots = asset.getEntitiesByName(equipment.nodeName)
+            if (roots.size != 1 && (equipment.slotId != null || equipment.category !in setOf("solar", "ev", "dg", "pump"))) continue
             for (root in roots) if (root != 0) equipmentRoots[root] = equipment
         }
         // Classify actual renderable entities by walking transform-parent ancestry.
@@ -475,11 +564,12 @@ class NativeHouseView(
                 val instance = tm.getInstance(entity)
                 entity = if (instance != 0) tm.getParent(instance) else 0
             }
+            equipment?.slotId?.let { inventoryMeshes[meshEntity] = it }
             floor?.meshEntities?.add(meshEntity)
             if (isRoof) roofRenderableEntities.add(meshEntity)
             val selection = when {
                 equipment != null -> AssetPick(equipment!!.label, equipment!!.category,
-                    equipment!!.assetKey)
+                    equipment!!.assetKey, equipmentFloorOrdinal = equipment!!.floorOrdinal ?: floor?.meta?.ordinal)
                 floor != null -> AssetPick(floor!!.meta.label, "floor",
                     floor!!.meta.let { "floor:${it.id}" }, floor!!.meta.ordinal)
                 else -> null
@@ -490,44 +580,6 @@ class NativeHouseView(
             "${activeFloors.size}/${meta.floors.size} floors, " +
             "${universalPicks.size} selectable renderables, " +
             "${equipmentRoots.size} equipment roots")
-    }
-
-    private fun createFloorSelector() {
-        universalFloorBar?.let { removeView(it) }
-        universalFloorBar = null
-        if (activeFloors.isEmpty()) return
-        val scroll = HorizontalScrollView(context).apply {
-            isHorizontalScrollBarEnabled = false
-            setBackgroundColor(Color.argb(220, 17, 39, 34))
-        }
-        val strip = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(10, 4, 10, 4)
-        }
-        fun action(label: String, floorOrdinal: Int) {
-            val button = TextView(context).apply {
-                text = label
-                setTextColor(Color.WHITE)
-                textSize = 11f
-                setPadding(14, 10, 14, 10)
-                setOnClickListener {
-                    if (floorOrdinal == -1) returnToOverview() else setSelectedFloor(floorOrdinal)
-                    emitFloorSelected(floorOrdinal)
-                    if (floorOrdinal == -1) emitObjectSelected(
-                        PickedObject("", "none"), "", isCleared = true)
-                }
-                contentDescription = if (floorOrdinal < 0) "Show complete building" else "Open $label"
-            }
-            strip.addView(button)
-        }
-        action("ALL", -1)
-        for (floor in activeFloors.sortedBy { it.meta.ordinal }) {
-            action(floor.meta.label, floor.meta.ordinal)
-        }
-        scroll.addView(strip)
-        addView(scroll, LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT,
-            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
-        universalFloorBar = scroll
     }
 
     private fun selectedFloorBandHeight(ordinal: Int): Float {
@@ -559,13 +611,16 @@ class NativeHouseView(
         cutawayTarget = 1f
         previousCutawayFrame = 0L
         inspectYaw = 0f
-        inspectElevation = 83f
-        inspectZoom = 1f
+        inspectElevation = if (universalMetadata?.runtimePlacement == true) 58f else 83f
+        inspectZoom = if (universalMetadata?.runtimePlacement == true) 1.35f else 1f
         liftFloorSpan = selectedFloorBandHeight(floor)
         val tm = viewer.engine.transformManager
         risingGroups.clear()
         hiddenRenderables.clear()
         for (level in activeFloors) {
+            if (level.meta.ordinal < floor) {
+                hiddenRenderables.addAll(level.meshEntities)
+            }
             if (level.meta.ordinal <= floor) continue
             val offset = liftFloorSpan * (0.6f + 0.19f *
                 (level.meta.ordinal - floor).toFloat())
@@ -599,7 +654,6 @@ class NativeHouseView(
                 (2.0 * (mid - box.center[1]) / extent).coerceIn(-1.0, 1.0)
                 else 0.0
         } else cutawayFocusY = 0.0
-        setBadgeText("Opening ${selected.meta.label}…")
         startRendering()
     }
 
@@ -613,7 +667,6 @@ class NativeHouseView(
         pauseOverviewOrbit()
         cutawayTarget = 0f
         previousCutawayFrame = 0L
-        setBadgeText("Restoring full building…")
         startRendering()
     }
 
@@ -679,17 +732,10 @@ class NativeHouseView(
             aboveHidden = hide
         }
         applyCutawayCamera(eased)
-        if (cutawayTarget == 1f && cutawayProgress >= 1f) {
-            val label = universalMetadata?.floors
-                ?.firstOrNull { it.ordinal == cutawayFloor }
-                ?.label ?: "Floor"
-            setBadgeText("$label · top view · ALL to close")
-        }
         if (cutawayTarget == 0f && cutawayProgress <= 0f) {
             resetCutaway()
             applyCamera()
             pauseOverviewOrbit()
-            setBadgeText("Complete building restored")
         }
     }
 
@@ -1024,10 +1070,25 @@ private inner class ModelPackLoadedEvent(
         viewer.view.pick(px, py, handler) { hit ->
             if (disposed || modelViewer !== viewer || !isAttachedToWindow ||
                 requestedVersion != modelRequestVersion || requestedPick != pickEpoch) return@pick
+            // Empty space is the gesture for leaving floor inspection.
+            if (hit.renderable == 0 && cutawayFloor != -1) {
+                returnToOverview()
+                emitFloorSelected(-1)
+                return@pick
+            }
+            if (renderableNames[hit.renderable]?.startsWith("swytcho_wire__") == true) return@pick
             val selection = universalPicks[hit.renderable] ?: return@pick
+            val slot = inventoryMeshes[hit.renderable]
+            val identity = if (slot == null) selection.assetKey else installedSlots?.get(slot) ?: return@pick
             val name = renderableNames[hit.renderable] ?: selection.label
             if (selection.floorOrdinal != null) {
-                if (cutawayFloor != -1) return@pick // use ALL to close
+                if (cutawayFloor != -1) {
+                    if (selection.floorOrdinal == cutawayFloor) {
+                        returnToOverview()
+                        emitFloorSelected(-1)
+                    }
+                    return@pick
+                }
                 setSelectedFloor(selection.floorOrdinal)
                 emitFloorSelected(selection.floorOrdinal)
                 emitObjectSelected(
@@ -1036,12 +1097,10 @@ private inner class ModelPackLoadedEvent(
             } else {
                 // All categories explicitly declared by the active ModelPack
                 // are selectable; do not hardcode the original demo equipment.
-                val picked = PickedObject(selection.label, selection.category)
+                val picked = PickedObject(selection.label, selection.category, selection.equipmentFloorOrdinal)
                 if (cutawayFloor == -1 || hit.renderable !in hiddenRenderables) {
-                    // Exact mesh highlight; no old house-specific name matching.
-                    highlightMeshes(PickedObject(selection.label, "object"), name)
-                    setBadgeText("${selection.label} · visual-only equipment")
-                    emitObjectSelected(picked, name, assetKeyOverride = selection.assetKey)
+                    clearHighlight()
+                    emitObjectSelected(picked, name, assetKeyOverride = identity)
                 }
             }
         }
@@ -1085,6 +1144,7 @@ private inner class ModelPackLoadedEvent(
         activeCableRoutes = null
         // Restore original materials and transforms before unloading.
         clearHighlight()
+        updateFloorLights(emptySet())
         resetCutaway()
 
         // Reset camera animation on model replacement, retaining the explicit mode.
@@ -1101,14 +1161,14 @@ private inner class ModelPackLoadedEvent(
         pauseOverviewOrbit()
 
         // Clear model-specific identity and selection state.
-        universalFloorBar?.let { removeView(it) }
-        universalFloorBar = null
         activeFloors.clear()
         universalPicks.clear()
         equipmentRoots.clear()
         roofGroupIds.clear()
         roofRenderableEntities.clear()
         universalMetadata = null
+        inventoryMeshes.clear()
+        installedSlots = null
         renderableNames.clear()
         selectedFloor = -1
 
@@ -1130,6 +1190,7 @@ private inner class ModelPackLoadedEvent(
             override fun onViewDetachedFromWindow(v: View) {
                 stopRendering()
                 clearHighlight()
+                updateFloorLights(emptySet())
                 resetCutaway()
                 electricalRenderer.release()
                 releaseExtras()
@@ -1160,21 +1221,17 @@ private inner class ModelPackLoadedEvent(
             modelViewer = null
             surfaceView = null
             renderableNames.clear()
-            selectionBadge = null
-            // Preserve a visible fallback and let React Native remain functional.
-            val fallback = android.widget.TextView(context).apply {
-                text = "House preview unavailable"
-                setTextColor(android.graphics.Color.WHITE)
-                gravity = android.view.Gravity.CENTER
+            post {
+                if (!disposed && modelViewer == null)
+                    emitModelPackLoaded("", """{"loadError":"Unable to initialize renderer"}""")
             }
-            addView(fallback, LayoutParams(-1, -1))
         }
     }
 
     private fun setupLighting(viewer: ModelViewer) {
         val engine = viewer.engine
         skybox = Skybox.Builder()
-            .color(0.25f, 0.31f, 0.34f, 1.0f)
+            .color(0.78f, 0.85f, 0.84f, 1.0f)
             .build(engine)
         viewer.scene.skybox = skybox
 
@@ -1211,8 +1268,16 @@ private inner class ModelPackLoadedEvent(
     private fun applyRenderedCamera(pose: RenderedCamera) {
         val viewer = modelViewer ?: return
         renderedCamera = pose
-        val yaw = Math.toRadians(pose.yaw.toDouble())
-        val elevation = Math.toRadians(pose.elevation.toDouble())
+        // Keep all orbit/reset/inspection math in the legacy relative camera space.
+        // Apply the current pack's front-heading offset only at the final lookAt.
+        // Missing metadata means zero offset; geometry and placement anchors stay unchanged.
+        val modelHeadingOffset = universalMetadata?.cameraFrontYawDegrees
+            ?.minus(frontYaw.toDouble()) ?: 0.0
+        val yaw = Math.toRadians(pose.yaw.toDouble() + modelHeadingOffset)
+        val heading = universalMetadata?.cameraFrontYawDegrees
+        val pitch = if (heading != null && cameraController.mode == HouseCameraMode.FRONT)
+            (pose.elevation - frontElevation * (1f - smoothStep(cutawayProgress))).coerceAtLeast(0f) else pose.elevation
+        val elevation = Math.toRadians(pitch.toDouble())
         val horizontal = pose.distance * cos(elevation)
         viewer.camera.lookAt(
             horizontal * sin(yaw),
@@ -1306,7 +1371,7 @@ private inner class ModelPackLoadedEvent(
                             if (cutawayFloor != -1) {
                                 if (cutawayProgress >= 1f && cutawayTarget == 1f) {
                                     inspectZoom = (inspectZoom * distance / lastPinchDistance)
-                                        .coerceIn(0.75f, 1.6f)
+                                        .coerceIn(0.75f, if (universalMetadata?.runtimePlacement == true) 3.5f else 1.6f)
                                     applyCutawayCamera(1f)
                                 }
                             } else {
@@ -1329,9 +1394,10 @@ private inner class ModelPackLoadedEvent(
                                 if (cutawayFloor != -1) {
                                     if (cutawayProgress >= 1f && cutawayTarget == 1f) {
                                         inspectYaw = (inspectYaw + dx / view.width * 100f)
-                                            .coerceIn(-60f, 60f)
+                                            .coerceIn(if (universalMetadata?.runtimePlacement == true) -180f else -60f,
+                                                if (universalMetadata?.runtimePlacement == true) 180f else 60f)
                                         inspectElevation = (inspectElevation - dy / view.height * 65f)
-                                            .coerceIn(62f, 86f)
+                                            .coerceIn(if (universalMetadata?.runtimePlacement == true) 30f else 62f, 86f)
                                         applyCutawayCamera(1f)
                                     }
                                 } else {
@@ -1412,6 +1478,10 @@ private inner class ModelPackLoadedEvent(
         applyQueuedModelIfReady()
         updateCutaway(frameTimeNanos)
         advanceOverviewCamera(frameTimeNanos)
+        if (floorLightDirty && (modelViewer?.progress ?: 0f) >= 0.999f) {
+            floorLightDirty = false
+            updateFloorLights(activeElectricalFlow?.litFloors.orEmpty())
+        }
         modelViewer?.render(frameTimeNanos)
         // ModelViewer adds GLB renderables asynchronously while drawing. Sync visibility
         // AFTER rendering so phase meshes can be toggled on the following frame.
@@ -1481,6 +1551,8 @@ private inner class ModelPackLoadedEvent(
 
     /** Pure Kotlin-reference cleanup; no Filament Engine calls here. */
     private fun forgetDetachedViewer() {
+        powerMaterials.clear()
+        floorLightDirty = false
         // The old GLB/engine no longer exists. Preserve only the latest JSON
         // so it can be revalidated when the ModelPack is loaded on reattach.
         activeElectricalModelId = null
@@ -1502,8 +1574,8 @@ private inner class ModelPackLoadedEvent(
         roofGroupIds.clear()
         roofRenderableEntities.clear()
         universalMetadata = null
-        universalFloorBar = null
-        selectionBadge = null
+        inventoryMeshes.clear()
+        installedSlots = null
     }
 
     fun dispose() {

@@ -1,0 +1,119 @@
+name: SWYTCHO Android RC2
+
+# Optional companion for the existing manual iOS workflow.
+# Push only on the test branch when the RC2 screen or local package changes.
+'on':
+  push:
+    branches: [feature/electrical-flow]
+    paths:
+      - .github/workflows/swytcho-android-rc2.yml
+      - src/features/home/components/PhaseOneTest.tsx
+      - src/features/buildingPhase1/**
+      - vendor/swytcho-building-viewer-*.tgz
+      - android/app/src/main/java/com/swytchomobile/nativefilament/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: swytcho-android-rc2-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    name: ARM64 test APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Check release inputs
+        run: |
+          set -euo pipefail
+          screen=src/features/home/components/PhaseOneTest.tsx
+          test -s "$screen"
+          test -s package-lock.json
+          test -f android/gradlew
+          test -f android/gradle/wrapper/gradle-wrapper.jar
+          if grep -q '@swytcho/building-viewer' "$screen"; then
+            test -s vendor/swytcho-building-viewer-1.0.0-rc.2.tgz
+            echo 'STAGE=package' >> "$GITHUB_ENV"
+          else
+            test -s src/features/buildingPhase1/index.tsx
+            echo 'STAGE=source' >> "$GITHUB_ENV"
+          fi
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22.13.1'
+          cache: npm
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Install locked JavaScript dependencies
+        run: |
+          set -euo pipefail
+          # Mirror the iOS app's treatment of its removed RN Filament wrapper.
+          # This applies only to the runner when the wrapper is absent from the lockfile.
+          if node -e 'process.exit(require("./package-lock.json").packages?.["node_modules/react-native-filament"] ? 1 : 0)'; then
+            shopt -s nullglob
+            for patch in patches/react-native-filament+*.patch; do
+              mv "$patch" "$RUNNER_TEMP/"
+            done
+          fi
+          npm ci --prefer-offline --no-audit --no-fund
+          if [[ "$STAGE" == package ]]; then
+            node -e 'if (require("./node_modules/@swytcho/building-viewer/package.json").version !== "1.0.0-rc.2") throw Error("RC2 package missing")'
+          fi
+
+      - name: Build standalone ARM64 release for testing
+        working-directory: android
+        run: |
+          set -euo pipefail
+          # A disposable test key stays on this runner. No release secrets are used.
+          keytool -genkeypair -noprompt -keystore "$RUNNER_TEMP/rc2-test.jks" \
+            -storetype JKS -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 30 \
+            -storepass android -keypass android -dname "CN=SWYTCHO RC2 Test"
+          bash ./gradlew :app:assembleRelease --build-cache --max-workers=3 --stacktrace \
+            -PreactNativeArchitectures=arm64-v8a \
+            -Pandroid.injected.signing.store.file="$RUNNER_TEMP/rc2-test.jks" \
+            -Pandroid.injected.signing.store.password=android \
+            -Pandroid.injected.signing.key.alias=androiddebugkey \
+            -Pandroid.injected.signing.key.password=android
+
+      - name: Verify APK signature, native ABI and embedded JS
+        run: |
+          set -euo pipefail
+          dir=android/app/build/outputs/apk/release
+          apk="$dir/app-release.apk"
+          if [[ ! -s "$apk" ]]; then
+            echo 'Expected the standard app-release.apk. Check build variants and output names.'
+            find android/app/build/outputs -name '*.apk' -print
+            exit 1
+          fi
+          signer="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)"
+          test -x "$signer"
+          "$signer" verify "$apk"
+          unzip -Z1 "$apk" > "$RUNNER_TEMP/rc2-entries.txt"
+          grep -Eq '^assets/.*[.]bundle$' "$RUNNER_TEMP/rc2-entries.txt"
+          grep -Eq '^lib/arm64-v8a/.*[.]so$' "$RUNNER_TEMP/rc2-entries.txt"
+          cp "$apk" "$RUNNER_TEMP/SwytchoMobile-$STAGE-arm64.apk"
+          echo "Android RC2 $STAGE build for $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: swytcho-android-rc2-${{ env.STAGE }}
+          path: ${{ runner.temp }}/SwytchoMobile-${{ env.STAGE }}-arm64.apk
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
