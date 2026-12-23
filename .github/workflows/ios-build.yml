@@ -76,6 +76,9 @@ jobs:
 
       # Fast-build preflight: no network or npm dependencies required.
       # The six hosted packs are audited explicitly on the developer machine.
+      - name: Check tracked renderer dependencies
+        run: node scripts/check-rc2-inputs.cjs ios
+
       - name: Validate ModelPack contract before dependency restore
         shell: bash
         run: node --experimental-strip-types src/features/three-d-engine/validation/modelPackAudit.cjs --self-test

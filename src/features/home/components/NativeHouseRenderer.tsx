@@ -1,5 +1,7 @@
 
 import React from 'react';
+import {StyleSheet, View} from 'react-native';
+import ViewerGrid from './ViewerGrid';
 import type {
   CodegenTypes,
   StyleProp,
@@ -54,8 +56,9 @@ export default function NativeHouseRenderer({
   style,
 }: Props) {
   return (
+    <View style={style}>
     <SWYTCHONativeHouse
-      style={style}
+      style={StyleSheet.absoluteFill}
       cameraMode={cameraMode}
       selectedFloor={selectedFloor as CodegenTypes.Int32}
       cameraResetKey={cameraResetKey as CodegenTypes.Int32}
@@ -78,5 +81,7 @@ export default function NativeHouseRenderer({
         });
       }}
     />
+    <ViewerGrid />
+    </View>
   );
 }

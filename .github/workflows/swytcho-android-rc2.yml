@@ -7,7 +7,11 @@ name: SWYTCHO Android RC2
     branches: [feature/electrical-flow]
     paths:
       - .github/workflows/swytcho-android-rc2.yml
-      - src/features/home/components/PhaseOneTest.tsx
+      - src/features/home/components/**
+      - src/features/home/data/**
+      - src/features/three-d-engine/**
+      - specs/SWYTCHONativeHouseNativeComponent.ts
+      - scripts/check-rc2-inputs.cjs
       - src/features/buildingPhase1/**
       - vendor/swytcho-building-viewer-*.tgz
       - android/app/src/main/java/com/swytchomobile/nativefilament/**
@@ -59,6 +63,9 @@ jobs:
           distribution: temurin
           java-version: '17'
           cache: gradle
+
+      - name: Check tracked renderer dependencies
+        run: node scripts/check-rc2-inputs.cjs android
 
       - name: Install locked JavaScript dependencies
         run: |

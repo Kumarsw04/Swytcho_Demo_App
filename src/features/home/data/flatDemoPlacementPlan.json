@@ -1,0 +1,94 @@
+{
+  "schemaVersion": 1,
+  "buildingModelId": "house_007",
+  "scaleStatus": "visual_demo_unverified",
+  "metersPerModelUnit": 47.60909958433447,
+  "placements": [
+    {
+      "instanceId": "demo_tv_01",
+      "applianceId": "tv_wall_flat_v1",
+      "floorId": "first",
+      "floorOrdinal": 1,
+      "floorGroupNodeName": "swytcho_floor_first",
+      "candidatePointId": "point_031_0_0",
+      "wallNodeName": "flat_mesh_215",
+      "sourcePathId": "path_031_0",
+      "translation": [
+        0.13257770480566308,
+        0.103473797,
+        -0.068330906
+      ],
+      "rotation": [
+        0,
+        0.7071067811865475,
+        0,
+        0.7071067811865476
+      ],
+      "scale": 0.021004388,
+      "clearanceBounds": {
+        "min": [
+          0.13257770480566308,
+          0.09628238752155878,
+          -0.08072349492
+        ],
+        "max": [
+          0.133586750020795,
+          0.11066520647844123,
+          -0.055938317079999994
+        ]
+      },
+      "mountStandOffMeters": 0.06020098303569129,
+      "clearedTerminalGeometry": [
+        "flat_mesh_340"
+      ],
+      "heightFraction": 0.5794930658649059,
+      "status": "visual_preview_only",
+      "electricalConnectionId": null,
+      "applianceRootNodeName": "placed_demo_tv_01"
+    },
+    {
+      "instanceId": "demo_ac_01",
+      "applianceId": "ac_wall_split_v1",
+      "floorId": "ground",
+      "floorOrdinal": 0,
+      "floorGroupNodeName": "swytcho_floor_ground",
+      "candidatePointId": "point_063_0_0",
+      "wallNodeName": "flat_mesh_317",
+      "sourcePathId": "path_063_0",
+      "translation": [
+        -0.09683574,
+        0.049215686,
+        -0.11634385345525458
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "scale": 0.021004388,
+      "clearanceBounds": {
+        "min": [
+          -0.10712789012,
+          0.046387420737754884,
+          -0.11634385345525458
+        ],
+        "max": [
+          -0.08654358988000001,
+          0.05246403902224512,
+          -0.1119475862394067
+        ]
+      },
+      "mountStandOffMeters": 0.07884769338413553,
+      "clearedTerminalGeometry": [
+        "flat_mesh_320"
+      ],
+      "heightFraction": 0.7200454131534902,
+      "status": "visual_preview_only",
+      "electricalConnectionId": null,
+      "applianceRootNodeName": "placed_demo_ac_01"
+    }
+  ],
+  "unplaced": [],
+  "variantModelId": "house_007_placement_v21"
+}

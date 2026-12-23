@@ -1,0 +1,155 @@
+{
+  "schemaVersion": 1,
+  "catalogId": "swytcho_appliances_v1",
+  "units": "m",
+  "appliances": [
+    {
+      "id": "ac_wall_split_v1",
+      "label": "AC",
+      "displayName": "Wall-mounted AC",
+      "category": "ac",
+      "modelId": "appliance_ac_wall_split_v1",
+      "modelPackFile": "ac_wall_split_v1.modelpack",
+      "geometrySha256": "239f296eebecd1d3c6a7e93762a596155cf4538690e18270d8aa1646bd96865a",
+      "rootNodeName": "appliance_mount_root",
+      "dimensionsMeters": {
+        "width": 0.9,
+        "height": 0.20930232504228316,
+        "depth": 0.20930232367864643
+      },
+      "dimensionStatus": "demo_scale_unverified",
+      "localBoundsMeters": {
+        "min": [
+          -0.45,
+          -0.10465116252114158,
+          0
+        ],
+        "max": [
+          0.45,
+          0.10465116252114158,
+          0.20930232367864643
+        ]
+      },
+      "coordinateFrame": {
+        "upAxis": "+Y",
+        "frontAxis": "+Z",
+        "origin": "wall_back_center"
+      },
+      "mounting": {
+        "surface": "wall",
+        "heightFraction": {
+          "min": 0.7,
+          "preferred": 0.86,
+          "max": 0.98
+        },
+        "visualClearanceMeters": {
+          "side": 0.04,
+          "top": 0.05,
+          "bottom": 0.03
+        },
+        "requiresClearanceCheck": true
+      },
+      "electrical": {
+        "connectionStatus": "unassigned",
+        "flowEnabled": false
+      },
+      "source": {
+        "fileName": "AC E.glb",
+        "sha256": "67a275a5f55952c921b59e12577f3a03bff609b8de5a93b5d90f370af15bd56a",
+        "rawBounds": {
+          "min": [
+            -0.2619854,
+            -0.11539534,
+            -0.053304054
+          ],
+          "max": [
+            0.26601446,
+            0.0073953248,
+            0.06948661
+          ]
+        },
+        "rawToDemoMetersScale": 1.7045459065083843,
+        "rawMountPivot": [
+          0.0020145300000000144,
+          -0.0540000076,
+          -0.053304054
+        ],
+        "frontOrientationStatus": "inferred_from_beveled_front"
+      }
+    },
+    {
+      "id": "tv_wall_flat_v1",
+      "label": "TV",
+      "displayName": "Wall-mounted TV",
+      "category": "tv",
+      "modelId": "appliance_tv_wall_flat_v1",
+      "modelPackFile": "tv_wall_flat_v1.modelpack",
+      "geometrySha256": "5780f3cfdd84162770bbbec2d268c74dc9ae9f49c9e6f11c2c92af63910626b8",
+      "rootNodeName": "appliance_mount_root",
+      "dimensionsMeters": {
+        "width": 1.1,
+        "height": 0.6247530600216709,
+        "depth": 0.04803973413231164
+      },
+      "dimensionStatus": "demo_scale_unverified",
+      "localBoundsMeters": {
+        "min": [
+          -0.55,
+          -0.31237653001083543,
+          0
+        ],
+        "max": [
+          0.55,
+          0.31237653001083543,
+          0.04803973413231164
+        ]
+      },
+      "coordinateFrame": {
+        "upAxis": "+Y",
+        "frontAxis": "+Z",
+        "origin": "wall_back_center"
+      },
+      "mounting": {
+        "surface": "wall",
+        "heightFraction": {
+          "min": 0.4,
+          "preferred": 0.55,
+          "max": 0.7
+        },
+        "visualClearanceMeters": {
+          "side": 0.04,
+          "top": 0.03,
+          "bottom": 0.03
+        },
+        "requiresClearanceCheck": true
+      },
+      "electrical": {
+        "connectionStatus": "unassigned",
+        "flowEnabled": false
+      },
+      "source": {
+        "fileName": "TV E.glb",
+        "sha256": "80bd00b7d78d10260c560b7fbf42a39ac1f2cd2da40bc2d9ce9d9709bdc1d64b",
+        "rawBounds": {
+          "min": [
+            -1.1028967,
+            -0.28637984,
+            -0.052390024
+          ],
+          "max": [
+            1.1056906,
+            0.9680035,
+            0.044064473
+          ]
+        },
+        "rawToDemoMetersScale": 0.4980559292358514,
+        "rawMountPivot": [
+          0.0013969499999999524,
+          0.34081183000000004,
+          -0.052390024
+        ],
+        "frontOrientationStatus": "assumed_positive_z"
+      }
+    }
+  ]
+}

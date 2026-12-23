@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "buildingModelId": "house_007",
+  "appliances": [
+    {
+      "instanceId": "demo_ac_01",
+      "applianceId": "ac_wall_split_v1",
+      "floorId": "ground"
+    },
+    {
+      "instanceId": "demo_tv_01",
+      "applianceId": "tv_wall_flat_v1",
+      "floorId": "first"
+    }
+  ]
+}
