@@ -1,9 +1,9 @@
-// PHASE 1 · APP SOURCE
+// PHASE 1 · PACKAGE · GRID RC3.2
 // Temporary host for device testing. This file is never part of the npm package.
 import React, {useRef, useState} from 'react';
 import {Button, Text, TextInput, View} from 'react-native';
 import {useIsFocused} from '@react-navigation/native';
-import {ModelPackRenderer, type BuildingViewerHandle, type BuildingInfo, type Power} from '../../buildingPhase1';
+import {ModelPackRenderer, type BuildingViewerHandle, type BuildingInfo, type Power} from '@swytcho/building-viewer';
 
 export default function PhaseOneTest() {
   const focused = useIsFocused();

@@ -361,6 +361,7 @@ jobs:
 
           test -d "$APP"
           test -s "$APP/main.jsbundle"
+          test -s "$APP/SWBRendererResources.bundle/swb-grid.glb"
 
           echo "SWYTCHO iOS application found"
           echo "React Native JavaScript bundle verified"
@@ -397,6 +398,7 @@ jobs:
           DSYM="$PRODUCTS/SwytchoMobile.app.dSYM"
           test -d "$APP"
           test -s "$APP/main.jsbundle"
+          test -s "$APP/SWBRendererResources.bundle/swb-grid.glb"
           test -d "$DSYM"
           lipo -archs "$APP/SwytchoMobile" | grep -qw arm64
           xcrun vtool -show-build "$APP/SwytchoMobile" | tee "$RUNNER_TEMP/swytcho-device-platform.txt"

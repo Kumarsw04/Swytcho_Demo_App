@@ -1,10 +1,10 @@
-name: SWYTCHO Android RC2
+name: SWYTCHO Android RC3.2
 
 # Optional companion for the existing manual iOS workflow.
-# Push only on the test branch when the RC2 screen or local package changes.
+# Push only on the test branch when the RC3.2 screen or local package changes.
 'on':
   push:
-    branches: [feature/electrical-flow]
+    branches: [feature/renderer-grid-rc3-2]
     paths:
       - .github/workflows/swytcho-android-rc2.yml
       - src/features/home/components/**
@@ -21,7 +21,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: swytcho-android-rc2-${{ github.ref }}
+  group: swytcho-android-rc3-2-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -46,7 +46,7 @@ jobs:
           test -f android/gradlew
           test -f android/gradle/wrapper/gradle-wrapper.jar
           if grep -q '@swytcho/building-viewer' "$screen"; then
-            test -s vendor/swytcho-building-viewer-1.0.0-rc.2.tgz
+            test -s vendor/swytcho-building-viewer-1.0.0-rc.3.2.tgz
             echo 'STAGE=package' >> "$GITHUB_ENV"
           else
             test -s src/features/buildingPhase1/index.tsx
@@ -80,7 +80,7 @@ jobs:
           fi
           npm ci --prefer-offline --no-audit --no-fund
           if [[ "$STAGE" == package ]]; then
-            node -e 'if (require("./node_modules/@swytcho/building-viewer/package.json").version !== "1.0.0-rc.2") throw Error("RC2 package missing")'
+            node -e 'if (require("./node_modules/@swytcho/building-viewer/package.json").version !== "1.0.0-rc.3.2") throw Error("RC3.2 package missing")'
           fi
 
       - name: Build standalone ARM64 release for testing
@@ -90,7 +90,7 @@ jobs:
           # A disposable test key stays on this runner. No release secrets are used.
           keytool -genkeypair -noprompt -keystore "$RUNNER_TEMP/rc2-test.jks" \
             -storetype JKS -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 30 \
-            -storepass android -keypass android -dname "CN=SWYTCHO RC2 Test"
+            -storepass android -keypass android -dname "CN=SWYTCHO RC3.2 Test"
           bash ./gradlew :app:assembleRelease --build-cache --max-workers=3 --stacktrace \
             -PreactNativeArchitectures=arm64-v8a \
             -Pandroid.injected.signing.store.file="$RUNNER_TEMP/rc2-test.jks" \
@@ -112,14 +112,15 @@ jobs:
           test -x "$signer"
           "$signer" verify "$apk"
           unzip -Z1 "$apk" > "$RUNNER_TEMP/rc2-entries.txt"
+          grep -Fxq "assets/swb-grid.glb" "$RUNNER_TEMP/rc2-entries.txt"
           grep -Eq '^assets/.*[.]bundle$' "$RUNNER_TEMP/rc2-entries.txt"
           grep -Eq '^lib/arm64-v8a/.*[.]so$' "$RUNNER_TEMP/rc2-entries.txt"
           cp "$apk" "$RUNNER_TEMP/SwytchoMobile-$STAGE-arm64.apk"
-          echo "Android RC2 $STAGE build for $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          echo "Android RC3.2 $STAGE build for $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v6
         with:
-          name: swytcho-android-rc2-${{ env.STAGE }}
+          name: swytcho-android-rc3-2-${{ env.STAGE }}
           path: ${{ runner.temp }}/SwytchoMobile-${{ env.STAGE }}-arm64.apk
           if-no-files-found: error
           retention-days: 7
