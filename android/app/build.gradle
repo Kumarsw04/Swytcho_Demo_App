@@ -123,3 +123,10 @@ dependencies {
         implementation jscFlavor
     }
 }
+
+// Side-by-side Android test install. Created only on this test branch.
+android {
+    defaultConfig {
+        applicationIdSuffix ".metertest"
+    }
+}

@@ -1,11 +1,14 @@
-name: SWYTCHO Android RC2
+name: SWYTCHO Android meter test 33
 
 # Optional companion for the existing manual iOS workflow.
-# Push only on the test branch when the RC2 screen or local package changes.
+# Build the Android meter test on its dedicated worktree branch.
 'on':
   push:
-    branches: [feature/electrical-flow]
+    branches: [feature/android-meter-test-33]
     paths:
+      - android/app/build.gradle
+      - vendor/swytcho-meter-test-*.tgz
+      - package-lock.json
       - .github/workflows/swytcho-android-rc2.yml
       - src/features/home/components/**
       - src/features/home/data/**
@@ -21,7 +24,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: swytcho-android-rc2-${{ github.ref }}
+  group: swytcho-meter-test-33-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -40,13 +43,13 @@ jobs:
       - name: Check release inputs
         run: |
           set -euo pipefail
-          screen=src/features/home/components/PhaseOneTest.tsx
+          screen=src/features/home/components/PhaseOneTest.android.tsx
           test -s "$screen"
           test -s package-lock.json
           test -f android/gradlew
           test -f android/gradle/wrapper/gradle-wrapper.jar
           if grep -q '@swytcho/building-viewer' "$screen"; then
-            test -s vendor/swytcho-building-viewer-1.0.0-rc.2.tgz
+            test -s vendor/swytcho-building-viewer-1.0.0-rc.3.3.tgz
             echo 'STAGE=package' >> "$GITHUB_ENV"
           else
             test -s src/features/buildingPhase1/index.tsx
@@ -80,8 +83,15 @@ jobs:
           fi
           npm ci --prefer-offline --no-audit --no-fund
           if [[ "$STAGE" == package ]]; then
-            node -e 'if (require("./node_modules/@swytcho/building-viewer/package.json").version !== "1.0.0-rc.2") throw Error("RC2 package missing")'
+            node -e 'if (require("./node_modules/@swytcho/building-viewer/package.json").version !== "1.0.0-rc.3.3") throw Error("RC2 package missing")'
           fi
+
+      - name: Check the two local Android packages
+        run: |
+          set -euo pipefail
+          node -e 'if(require("./node_modules/@swytcho/meter-test/package.json").version!=="0.1.0") throw Error("Missing test module")'
+          ./node_modules/.bin/react-native config > "$RUNNER_TEMP/meter-config.json"
+          node -e 'const d=require(process.argv[1]).dependencies; for(const n of ["@swytcho/meter-test","@swytcho/building-viewer"]) if(!d[n]?.platforms?.android?.sourceDir) throw Error("Android autolink missing "+n)' "$RUNNER_TEMP/meter-config.json"
 
       - name: Build standalone ARM64 release for testing
         working-directory: android
@@ -112,15 +122,18 @@ jobs:
           test -x "$signer"
           "$signer" verify "$apk"
           unzip -Z1 "$apk" > "$RUNNER_TEMP/rc2-entries.txt"
+          grep -Fxq "assets/swb-grid.glb" "$RUNNER_TEMP/rc2-entries.txt"
+          grep -Fxq "assets/swm-meter-v1.modelpack" "$RUNNER_TEMP/rc2-entries.txt"
+          grep -Fxq "assets/swm-mapping.json" "$RUNNER_TEMP/rc2-entries.txt"
           grep -Eq '^assets/.*[.]bundle$' "$RUNNER_TEMP/rc2-entries.txt"
           grep -Eq '^lib/arm64-v8a/.*[.]so$' "$RUNNER_TEMP/rc2-entries.txt"
-          cp "$apk" "$RUNNER_TEMP/SwytchoMobile-$STAGE-arm64.apk"
-          echo "Android RC2 $STAGE build for $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          cp "$apk" "$RUNNER_TEMP/SWYTCHO-Meter-Test-arm64.apk"
+          echo "Android Meter Test 33 $STAGE build for $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v6
         with:
-          name: swytcho-android-rc2-${{ env.STAGE }}
-          path: ${{ runner.temp }}/SwytchoMobile-${{ env.STAGE }}-arm64.apk
+          name: SWYTCHO-Meter-Test-arm64
+          path: ${{ runner.temp }}/SWYTCHO-Meter-Test-arm64.apk
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
