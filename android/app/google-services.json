@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "989627920894",
+    "project_id": "react-native-notificatio-4f526",
+    "storage_bucket": "react-native-notificatio-4f526.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:989627920894:android:188c448ea30cd84a63d0af",
+        "android_client_info": {
+          "package_name": "com.swytchomobile"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCguOajllUjJlUR6BXd-3jG01SxzdXffg0"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

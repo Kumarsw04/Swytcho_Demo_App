@@ -1,0 +1,7 @@
+{
+  "buildingModelId": "house_007",
+  "status": "visual_demo_unverified",
+  "lowerFloorId": "ground",
+  "upperFloorId": "first",
+  "assumedFloorToFloorMeters": 3.0
+}

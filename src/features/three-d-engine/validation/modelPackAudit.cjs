@@ -268,4 +268,5 @@ async function main() {
   console.log(`ModelPack audit: ${passed}/${sources.length} passed; ${warningCount} warning(s)`);
   if (passed!==sources.length) process.exitCode=1;
 }
-main().catch(e=>{console.error(e.message);process.exitCode=1;});
+module.exports={audit,readArchive,glbJson};
+if(require.main===module) main().catch(e=>{console.error(e.message);process.exitCode=1;});

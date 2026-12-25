@@ -11,7 +11,10 @@
     "postinstall": "patch-package"
   },
   "dependencies": {
+    "@notifee/react-native": "^9.1.8",
     "@react-native-community/blur": "^4.4.1",
+    "@react-native-firebase/app": "^27.2.0",
+    "@react-native-firebase/messaging": "^27.2.0",
     "@react-navigation/bottom-tabs": "^7.22.0",
     "@react-navigation/native": "^7.5.2",
     "lucide-react-native": "^1.76.0",
@@ -62,7 +65,7 @@
     },
     "ios": {
       "componentProvider": {
-         "SWYTCHONativeHouse": "SWYTCHONativeHouseComponentView"
+        "SWYTCHONativeHouse": "SWYTCHONativeHouseComponentView"
       }
     }
   }
