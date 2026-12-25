@@ -2,7 +2,7 @@
  * @format
  */
 
-import { AppRegistry, Platform } from 'react-native';
+import { AppRegistry, PermissionsAndroid, Platform } from 'react-native';
 import App from './App';
 import { name as appName } from './app.json';
 
@@ -33,14 +33,14 @@ setUpNativeNotifyDisplay();
 async function registerThisDevice() {
   try {
     const messaging = getMessaging();
-    const authStatus = await requestPermission(messaging);
-    // 1 = authorized, 2 = provisional; anything else means the user declined.
-    if (authStatus !== 1 && authStatus !== 2) {
-      console.log('[NativeNotify] notifications not allowed yet');
-      return;
-    }
 
     if (Platform.OS === 'ios') {
+      // 1 = authorized, 2 = provisional; anything else means the user declined.
+      const authStatus = await requestPermission(messaging);
+      if (authStatus !== 1 && authStatus !== 2) {
+        console.log('[NativeNotify] notifications not allowed yet');
+        return;
+      }
       const apnsToken = await getAPNSToken(messaging);
       await registerNativeNotifyDevice({
         appId: NN_APP_ID,
@@ -50,6 +50,18 @@ async function registerThisDevice() {
       });
       console.log('[NativeNotify] register ok (ios)');
       return;
+    }
+
+    // Android 13+ (API 33) asks for the notification permission at runtime —
+    // without it the app registers fine but shows nothing.
+    if (Number(Platform.Version) >= 33) {
+      const permission = await PermissionsAndroid.request(
+        PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS,
+      );
+      if (permission !== PermissionsAndroid.RESULTS.GRANTED) {
+        console.log('[NativeNotify] notifications not allowed yet');
+        return;
+      }
     }
 
     const fcmToken = await getToken(messaging);
